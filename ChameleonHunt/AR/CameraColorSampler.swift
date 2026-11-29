@@ -81,43 +81,58 @@ enum CameraColorSampler {
         return Color3(clamp01(Float(r / 255)), clamp01(Float(g / 255)), clamp01(Float(b / 255)))
     }
 
-    /// The whole picture's brightness (0…1), averaged over `columns` × `rows` cells, row by
-    /// row, in the sensor's own orientation (LensCover only needs how it varies, not which
-    /// way up it is). 64 pixels a cell: a few hundredths of a millisecond a frame.
-    static func brightnessGrid(from frame: ARFrame, columns: Int, rows: Int) -> [Float]? {
+    /// The whole picture averaged over `columns` × `rows` cells, row by row, in the
+    /// sensor's own orientation (the same as the camera's intrinsics): brightness (0…1)
+    /// and the red part of the colour (Cr, −0.5…0.5), for LensCover. 16 pixels a cell:
+    /// a few hundredths of a millisecond a frame.
+    static func lensGrids(from frame: ARFrame, columns: Int, rows: Int) -> (brightness: [Float], redness: [Float])? {
         let buffer = frame.capturedImage
         let format = CVPixelBufferGetPixelFormatType(buffer)
         let isFullRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         guard columns > 0, rows > 0,
               isFullRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-              CVPixelBufferGetPlaneCount(buffer) >= 1 else { return nil }
+              CVPixelBufferGetPlaneCount(buffer) >= 2 else { return nil }
 
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let lumaBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+        guard let lumaBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+              let chromaBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) else { return nil }
         let width = CVPixelBufferGetWidthOfPlane(buffer, 0)
         let height = CVPixelBufferGetHeightOfPlane(buffer, 0)
-        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
-        guard width >= columns * 8, height >= rows * 8 else { return nil }
+        let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let chromaWidth = CVPixelBufferGetWidthOfPlane(buffer, 1)
+        let chromaHeight = CVPixelBufferGetHeightOfPlane(buffer, 1)
+        let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+        let samples = 4
+        guard width >= columns * samples, height >= rows * samples, chromaWidth > 0, chromaHeight > 0 else { return nil }
         let luma = lumaBase.assumingMemoryBound(to: UInt8.self)
+        let chroma = chromaBase.assumingMemoryBound(to: UInt8.self)
 
-        let samples = 8
-        var grid = [Float](repeating: 0, count: columns * rows)
+        var brightness = [Float](repeating: 0, count: columns * rows)
+        var redness = [Float](repeating: 0, count: columns * rows)
         for row in 0..<rows {
             for column in 0..<columns {
-                var sum = 0
+                var sumY = 0, sumCr = 0
                 for sy in 0..<samples {
                     let y = ((row * samples + sy) * 2 + 1) * height / (rows * samples * 2)
+                    let cy = min(y / 2, chromaHeight - 1)
                     for sx in 0..<samples {
                         let x = ((column * samples + sx) * 2 + 1) * width / (columns * samples * 2)
-                        sum += Int(luma[y * stride + x])
+                        sumY += Int(luma[y * lumaStride + x])
+                        sumCr += Int(chroma[cy * chromaStride + min(x / 2, chromaWidth - 1) * 2 + 1])
                     }
                 }
-                var value = Float(sum) / Float(samples * samples) / 255
-                if !isFullRange { value = (value - 16 / 255) * (255 / 219) }
-                grid[row * columns + column] = clamp01(value)
+                let n = Float(samples * samples)
+                var y = Float(sumY) / n / 255
+                var cr = (Float(sumCr) / n - 128) / 255
+                if !isFullRange {
+                    y = (y - 16 / 255) * (255 / 219)
+                    cr *= 255 / 224
+                }
+                brightness[row * columns + column] = clamp01(y)
+                redness[row * columns + column] = min(max(cr, -0.5), 0.5)
             }
         }
-        return grid
+        return (brightness, redness)
     }
 }

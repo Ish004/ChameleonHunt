@@ -1012,6 +1012,91 @@ do {
     check(!lens.covered, "then they're back")
 }
 
+section("A hand over part of the camera")
+do {
+    let columns = LensFixtures.columns, rows = LensFixtures.rows
+    func mask(_ brightness: [Float], _ redness: [Float]) -> LensCover.Mask {
+        LensCover.mask(brightness: brightness, redness: redness, columns: columns, rows: rows)!
+    }
+    func reading(_ brightness: [Float], onLens: Float) -> LensCover.Reading {
+        LensCover.reading(grid: LensCover.halved(brightness, columns: columns, rows: rows),
+                          columns: columns / 2, rows: rows / 2, onLens: onLens)!
+    }
+    // The playtest screenshot: a hand over most of the camera, a monitor and a bin beside it.
+    let real = mask(LensFixtures.handBrightness, LensFixtures.handRedness)
+    let realReading = reading(LensFixtures.handBrightness, onLens: real.share)
+    var asBefore = realReading
+    asBefore.onLens = 0
+    check(!LensCover.looksCovered(asBefore),
+          String(format: "the screenshot: the whole-picture check alone passes it as clear (%.0f%% edges), which is how they showed",
+                 asBefore.edges * 100))
+    check(real.share >= LensCover.mostlyCovered && LensCover.looksCovered(realReading),
+          String(format: "but %.0f%% of it is a hand on the lens, so it counts as covered", real.share * 100))
+    check(real.share(around: SIMD2(0.12, 0.15), radius: SIMD2(0.05, 0.07)) < LensCover.hiddenFrom,
+          "the bin, top left, isn't taken for the hand")
+
+    // A room with things in it: edges every few cells, ordinary colours.
+    func room() -> (brightness: [Float], redness: [Float]) {
+        var brightness: [Float] = [], redness: [Float] = []
+        for row in 0..<rows {
+            for column in 0..<columns {
+                brightness.append(0.3 + 0.15 * Float((column / 5 + row / 4) % 2) + Float((column * 7 + row * 13) % 5) * 0.002)
+                redness.append(0.02)
+            }
+        }
+        return (brightness, redness)
+    }
+    func painted(_ base: (brightness: [Float], redness: [Float]), where inside: (Int, Int) -> Bool,
+                 brightness y: (Int, Int) -> Float, redness red: Float) -> (brightness: [Float], redness: [Float]) {
+        var out = base
+        for row in 0..<rows { for column in 0..<columns where inside(column, row) {
+            out.brightness[row * columns + column] = y(column, row)
+            out.redness[row * columns + column] = red
+        } }
+        return out
+    }
+    let clearRoom = room()
+    check(mask(clearRoom.brightness, clearRoom.redness).share == 0, "a room with nothing on the lens has nothing on it")
+
+    // A finger over the bottom right corner: the glow of the hand, smooth, from the edge in.
+    let finger = painted(clearRoom, where: { c, r in Float(c - 47) * Float(c - 47) / 484 + Float(r - 35) * Float(r - 35) / 289 < 1 },
+                         brightness: { c, r in 0.08 + Float(c + r) * 0.0004 }, redness: 0.065)
+    let fingerMask = mask(finger.brightness, finger.redness)
+    let fingerReading = reading(finger.brightness, onLens: fingerMask.share)
+    check(fingerMask.share > 0.1 && !LensCover.looksCovered(fingerReading),
+          String(format: "a finger over a corner (%.0f%% of the picture) isn't the whole camera covered", fingerMask.share * 100))
+    check(fingerMask.share(around: SIMD2(0.9, 0.88), radius: SIMD2(0.05, 0.07)) >= LensCover.hiddenFrom,
+          "but a chameleon behind it is hidden")
+    check(fingerMask.share(around: SIMD2(0.25, 0.3), radius: SIMD2(0.05, 0.07)) == 0, "and one elsewhere isn't")
+    check(fingerMask.share(around: SIMD2(1.5, 0.5), radius: SIMD2(0.05, 0.07)) == 0, "nor one off the picture")
+
+    // Dim and dark things in the room that aren't on the lens.
+    let floor = painted(clearRoom, where: { _, r in r >= 22 }, brightness: { c, r in 0.16 + Float(r) * 0.001 + Float(c) * 0.0005 },
+                        redness: 0.045)
+    check(mask(floor.brightness, floor.redness).share == 0, "a dark wooden floor across the bottom isn't (not red enough)")
+    let bin = painted(clearRoom, where: { c, r in c >= 10 && c < 38 && r >= 6 && r < 30 },
+                      brightness: { _, _ in 0.15 }, redness: 0.09)
+    check(mask(bin.brightness, bin.redness).share == 0, "an orange bin in shadow in the middle of the view isn't (not at the edge)")
+    let shadow = painted(clearRoom, where: { c, r in c < 4 && r < 6 }, brightness: { _, _ in 0.02 }, redness: 0)
+    check(mask(shadow.brightness, shadow.redness).share == 0, "a small dark corner isn't (too small)")
+    let sofa = painted(clearRoom, where: { _, r in r >= 24 }, brightness: { c, r in c % 6 == 0 || r == 30 ? 0.09 : 0.15 },
+                       redness: 0.09)
+    check(mask(sofa.brightness, sofa.redness).share == 0,
+          "a dark red sofa across the bottom isn't: its seams split it into pieces too small")
+
+    // One chameleon's hiding, over time.
+    var hold = LensCover.Hold()
+    hold.update(blocked: false, time: 0)
+    check(hold.fade == 1 && !hold.hides, "nothing on the lens: shown")
+    hold.update(blocked: true, time: 0.1)
+    check(hold.fade == 0 && hold.hides, "a hand over it: gone that frame")
+    var t = 0.1
+    while t < 0.6 { t += 1.0 / 60; hold.update(blocked: false, time: t) }
+    check(hold.hides, "still gone just after the hand moves, while the exposure settles")
+    while t < 1.5 { t += 1.0 / 60; hold.update(blocked: false, time: t) }
+    check(!hold.hides && hold.fade > 0.9, "then back")
+}
+
 section("Swarm's difficulty")
 do {
     let easy = HuntDifficulty.easy, medium = HuntDifficulty.medium, hard = HuntDifficulty.hard

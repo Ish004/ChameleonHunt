@@ -10,11 +10,11 @@
 import Foundation
 
 enum AppVersion {
-    static let number = "8.0"
+    static let number = "8.1"
     static let built = "29 Nov 2026"
 
     /// What changed in this build, for the home screen.
-    static let summary = "Squad: friends join the host's room from a map it sends, with clearer steps and Try again; covering the camera hides the chameleons at once"
+    static let summary = "A hand over part or most of the camera hides the chameleons behind it; covered, they all go"
 
     /// The build label while testing; in the App Store build, the version players see
     /// there ("Version 1.0"), so the two never disagree.

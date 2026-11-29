@@ -139,6 +139,49 @@ while you walk around (see *Living camouflage*). Hand over; the seeker picks **E
 chameleon after the first. A found one pops back out as itself with a pink outline; when time runs out the rest come
 out too, outlined in white (v7.7).
 
+## v8.1: a hand over most of the camera
+
+v8.0 hid the chameleons when the camera was covered, judging the picture as a whole: dark
+and without an edge anywhere. The next playtest covered most of the camera but not all:
+a hand over about 70% of the picture, a monitor and a bin in the rest. The picture as a
+whole then has plenty of edges, so it passed as clear, and the chameleons over the hand
+showed as plainly as before.
+
+Now each part of the picture is looked at too (`Core/LensCover.swift`, `Mask`). The
+screenshot was measured, cell by cell, with the game's keys and the chameleons painted
+out:
+- **The hand**: smooth (it's far too close to be in focus), dark (0.07 to 0.12 of full
+  brightness) and strongly red, because light through skin loses its green and blue: in
+  most cells the red part of its colour was 0.65 to 0.9 of its brightness.
+- **The room beside it**: 0.01 to 0.45 on that count, the orange bin highest.
+- So a part of the picture is taken to have something on the lens when it is smooth,
+  dark (under 0.25) and red past 0.55 of its brightness, or simply black (under 0.04), and
+  is part of a piece that reaches the edge of the picture and covers at least a tenth of
+  it. A hand always comes in from an edge; a dark-red cushion in the middle of the view
+  doesn't count however it looks.
+
+What happens:
+- **Half the picture or more** with something on the lens counts as the camera covered
+  (v8.0): every chameleon goes, and the hint says "Camera covered". The screenshot comes
+  out at 72%.
+- **Less than half** (a finger over a corner): only the chameleons with a quarter or more
+  of their outline behind it are hidden, at once; they come back 0.6 s after it moves
+  off, fading in. A tap on one doesn't count, and it learns no colours meanwhile.
+
+Tested in Tools/coretest, including the screenshot itself as numbers
+(`Tools/coretest/LensFixtures.swift`): the whole-picture check alone passes it as clear,
+the new one covers it, and the bin isn't taken for the hand. With drawn pictures: a finger
+over a corner hides the chameleon behind it and not one elsewhere; a dark wooden floor, an
+orange bin in shadow in the middle of the view, a small dark corner and a dark red sofa
+with seams aren't taken for anything on the lens.
+
+Not seen on a device. The limits come from one screenshot of one hand in one room. A
+sleeve or anything else that isn't red, over part of the lens without blacking it out,
+isn't caught; nor, the other way, could a big, plain, dim red or orange surface filling
+the bottom of the view be told from a hand, and the chameleons on it would hide until
+the seeker moves. The diagnostics overlay's "Camera picture" line shows how much of the
+picture is on the lens and how many chameleons are behind it.
+
 ## v8.0: syncing a squad, and a covered camera
 
 ### Squad: friends join the host's room
@@ -214,8 +257,8 @@ and Paint & Hide.
   cells with an edge between them) come from the screenshot, read by eye. The diagnostics
   overlay now shows the camera picture's brightness and edges, so covering the camera, a
   dim room and a blank wall close up would show whether they need moving.
-- A finger over part of the lens, with the rest of the room still in view, isn't covered.
-  A chameleon under the finger can still show there.
+- A finger over part of the lens, with the rest of the room still in view, wasn't covered.
+  A chameleon under the finger could still show there (fixed in v8.1).
 
 ## v7.9: designed like the games it sits next to
 

@@ -393,6 +393,8 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         forgetHuntMap(sessionRestarted: true)
         lensCover.reset()
         lensReading = nil
+        lensMask = .clear
+        lensHolds = [:]
         coverFade = 1
         hideAnchor = nil
         worldMap = nil
@@ -2002,6 +2004,8 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
                 return
             }
             if let actor = scatter.unfoundActor(near: point, excludingOwner: squadMode ? squadMe : nil, reach: reach) {
+                // Behind a hand over part of the lens: not to be found by feel.
+                if behindLens(actor) { return }
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 if squadMode { onSquadClaim?(actor.id) } else { onSeekerFoundOne?(actor) }
             } else {
@@ -2012,6 +2016,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
             return
         }
         guard mode == .hunting, characterStatus == .visible, !lensCover.covered else { return }
+        if let actor = presenter.actor, behindLens(actor) { return }
         if hitsCharacter(near: gesture.location(in: arView)) {
             setMode(.showing)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -2283,19 +2288,26 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
 
     // MARK: - A covered camera
 
-    /// Each frame while there are chameleons to show: is anything of the room in view?
-    /// (LensCover has why.) Hides them at once when it isn't; brings them back gently.
+    /// Each frame while there are chameleons to show: is anything of the room in view, and
+    /// which parts of the picture have something on the lens? (LensCover has why.) The
+    /// whole camera covered hides them all at once; part of it, the ones behind that part
+    /// (lensFade, from updateActors). Either way they come back gently.
     private func watchLens(_ frame: ARFrame) {
         let dt = Float(min(max(frame.timestamp - lastCoverTime, 0), 0.1))
         lastCoverTime = frame.timestamp
         guard mode == .showing || mode == .hunting || (mode == .placing && scatterMode),
-              let grid = CameraColorSampler.brightnessGrid(from: frame, columns: Self.lensColumns, rows: Self.lensRows),
-              let reading = LensCover.reading(grid: grid, columns: Self.lensColumns, rows: Self.lensRows) else {
+              let grids = CameraColorSampler.lensGrids(from: frame, columns: Self.lensColumns, rows: Self.lensRows),
+              let mask = LensCover.mask(brightness: grids.brightness, redness: grids.redness,
+                                        columns: Self.lensColumns, rows: Self.lensRows),
+              let reading = LensCover.reading(grid: LensCover.halved(grids.brightness, columns: Self.lensColumns, rows: Self.lensRows),
+                                              columns: Self.lensColumns / 2, rows: Self.lensRows / 2, onLens: mask.share) else {
             if lensCover.covered { lensCover.reset() }
+            lensMask = .clear
             coverFade = 1
             return
         }
         lensReading = reading
+        lensMask = mask
         if lensCover.update(reading, time: frame.timestamp) {
             coverFade = 0
         } else {
@@ -2303,9 +2315,36 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         }
     }
 
-    private static let lensColumns = 24
-    private static let lensRows = 18
+    /// How much of this chameleon's outline, as the camera sees it now, has something on
+    /// the lens in front of it.
+    private func lensShare(of actor: ChameleonActor, camera: ARCamera) -> Float {
+        guard lensMask.share > 0 else { return 0 }
+        let centre = actor.worldCenter
+        let inCamera = camera.transform.inverse.transformPoint(centre)
+        let z = -inCamera.z
+        guard z > 0.05 else { return 0 }
+        let k = camera.intrinsics
+        let width = Float(camera.imageResolution.width), height = Float(camera.imageResolution.height)
+        guard width > 0, height > 0 else { return 0 }
+        let reach = simd_distance(centre, actor.characterToWorld.transformPoint(actor.geometry.boundsMax))
+        let point = SIMD2<Float>((k[0][0] * inCamera.x / z + k[2][0]) / width,
+                                 (k[1][1] * -inCamera.y / z + k[2][1]) / height)
+        let radius = SIMD2<Float>(k[0][0] * reach / z / width, k[1][1] * reach / z / height)
+        return lensMask.share(around: point, radius: radius)
+    }
+
+    /// Hidden behind something on the lens right now (no taps, nothing learned).
+    private func behindLens(_ actor: ChameleonActor) -> Bool {
+        lensCover.covered || lensHolds[actor.id]?.hides == true
+    }
+
+    /// 48 × 36: a cell is about the size of a chameleon a couple of metres away.
+    private static let lensColumns = 48
+    private static let lensRows = 36
     private var lastCoverTime: TimeInterval = 0
+    private var lensMask = LensCover.Mask.clear
+    /// Each chameleon's own hiding behind part of the picture, by id.
+    private var lensHolds: [UUID: LensCover.Hold] = [:]
 
     // MARK: - Keeping its place in the room
 
@@ -2540,6 +2579,11 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         let difficulty = activeDifficulty
         for actor in actors {
             var fade: Float = (scatterMode ? trackingFade : 1) * coverFade
+            // Part of the picture with something on the lens, over this one (LensCover).
+            var hold = lensHolds[actor.id] ?? LensCover.Hold()
+            let overLens = !actor.isMarked && lensShare(of: actor, camera: frame.camera) >= LensCover.hiddenFrom
+            fade *= hold.update(blocked: overLens, time: frame.timestamp)
+            lensHolds[actor.id] = hold
             var camouflage: Float = 1
             var tell: Float = 0
             let own = squadMode && actor.owner == squadMe
@@ -2606,7 +2650,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         guard !lensCover.covered, !livingFrameInFlight, frame.timestamp - lastLivingTime > interval else { return }
         let living = actors.filter {
             $0.effectiveLivingStrength > 0.02 && !$0.isMarked && !$0.suppressed && !$0.shownAsMine
-                && !$0.isRefreshingSkin && $0.isOnScreen(in: arView)
+                && !$0.isRefreshingSkin && !behindLens($0) && $0.isOnScreen(in: arView)
         }
         .sorted { simd_distance_squared($0.worldCenter, camera.translation) < simd_distance_squared($1.worldCenter, camera.translation) }
         guard !living.isEmpty, let snapshot = LiveFrameSnapshot(frame) else { return }
@@ -2675,7 +2719,8 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         var lines: [String] = []
         lines.append("Build \(AppVersion.label)")
         if let lensReading {
-            lines.append("Camera picture: brightness \(String(format: "%.3f", lensReading.brightness)) · edges \(String(format: "%.1f", lensReading.edges * 100))% · \(lensCover.covered ? "covered" : "clear")")
+            let behind = actors.filter(behindLens).count
+            lines.append("Camera picture: brightness \(String(format: "%.3f", lensReading.brightness)) · edges \(String(format: "%.1f", lensReading.edges * 100))% · on the lens \(Int(lensReading.onLens * 100))% · \(lensCover.covered ? "covered" : "clear") · \(behind) behind it")
         }
         lines.append("Tracking: \(Self.describe(frame.camera.trackingState)) · map: \(Self.describe(frame.worldMappingStatus)) · saved map: \(worldMap == nil ? "no" : "yes")")
         if scatterMode {

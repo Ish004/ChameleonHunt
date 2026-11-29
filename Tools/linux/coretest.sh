@@ -15,5 +15,5 @@ cd "$out"
 swiftc -O -parse-as-library -emit-module -emit-library -static -module-name simd \
     -emit-module-path "$out/simd.swiftmodule" -o "$out/libsimd.a" "$root/Tools/linux/simd.swift"
 swiftc -O -swift-version 6 -I "$out" -L "$out" -lsimd -o "$out/coretest" \
-    "$root/Tools/coretest/main.swift" "$root"/ChameleonHunt/Core/*.swift
+    "$root"/Tools/coretest/*.swift "$root"/ChameleonHunt/Core/*.swift
 "$out/coretest"
