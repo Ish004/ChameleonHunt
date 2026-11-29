@@ -10,8 +10,8 @@
 //  skins) — so the game never depends on every guest reaching every other guest.
 //
 //  Each packet starts with one byte saying what it is: a game message (JSON), or raw AR
-//  collaboration data (which ARKit uses to merge everyone's view of the room) — the parts
-//  ARKit says must arrive sent reliably, the rest allowed to drop, and relayed the same way.
+//  collaboration data (which ARKit uses to merge a guest's view of the room with the
+//  host's) — the parts ARKit says must arrive sent reliably, the rest allowed to drop.
 //
 //  Anything big — a LiDAR device's map of the room, a chameleon's camouflage — goes as a
 //  resource (a file transfer), never as a message. Big messages on the reliable channel
@@ -221,10 +221,12 @@ final class PeerLink: NSObject, ObservableObject {
                 onMessage?(message, peer)
             }
         case .collaboration, .optionalCollaboration:
+            // Not passed on to the other guests any more (v8.0). It was so every device could
+            // merge its map with every other, but since v6.8 a device only has to sync with
+            // the host, and chameleons travel as spots from the host's reference point. With
+            // four players the host was sending three streams of map data to three phones,
+            // and the one stream that mattered (the host's own) queued behind them.
             onCollaboration?(Data(body))
-            // The host passes AR map updates on, so every device can merge with every other —
-            // the droppable ones still droppable.
-            if role == .host { sendCollaboration(Data(body), reliable: kind == .collaboration, except: peer) }
         }
     }
 

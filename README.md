@@ -139,6 +139,84 @@ while you walk around (see *Living camouflage*). Hand over; the seeker picks **E
 chameleon after the first. A found one pops back out as itself with a pink outline; when time runs out the rest come
 out too, outlined in white (v7.7).
 
+## v8.0: syncing a squad, and a covered camera
+
+### Squad: friends join the host's room
+
+Getting everyone synced after the host taps Start could take minutes, or never happen.
+Why it was so hard:
+- A guest synced only when ARKit's collaborative session had merged the guest's own map
+  of the room with the host's. That needs both devices to have seen the same patch of
+  room, with enough detail, from similar angles, and to keep swapping updates until ARKit
+  is sure. In a plain room, or with the guest standing a little to one side, it can just
+  never happen, and nothing shows how close it is.
+- The host put its reference point down the moment syncing started. A guest whose AR
+  session wasn't running yet missed that, and had to wait for a later merge to carry it.
+- The host passed every guest's AR updates on to every other guest, though since v6.8 only
+  the host's matter. With four players, three streams went round three times each,
+  competing with the updates the guests needed from the host.
+- The screen said the same thing whatever was going wrong.
+
+What changed (`AR/ARSessionController.swift`, "Joining the host's room";
+`App/Squad/SquadGame.swift`; `App/Squad/PeerLink.swift`; `UI/SquadViews.swift`):
+- **The host sends its map of the room**, with the reference point in it, as a file to
+  everyone, as soon as ARKit has mapped enough, then every 10 seconds while anyone is still
+  syncing (each one has seen more of the room). A guest restarts its AR on that map and
+  finds its place in it by recognising what its camera sees, the way Paint & Hide finds a
+  hidden chameleon again after the handoff. It doesn't need the two devices
+  to agree back and forth, only for the guest to look at what the host looked at.
+- The merge still runs until the map arrives, so a guest that would have synced before
+  still can.
+- The reference point is in the map, so it can't be missed. Only the reference point goes
+  with the map, not the host's other anchors, which would only make the file bigger.
+- The host no longer passes guests' AR updates to each other.
+- **Each phone says what it's waiting for.** The host: "Look around slowly first", until
+  ARKit has mapped enough to send. A guest: "Getting Ana's room…", until the map arrives.
+  If a guest has the map but still isn't synced 30 seconds into syncing (or after the last
+  try), a **Try again** key starts the search on it afresh.
+- The trade-off: a guest that joins by map leaves ARKit's collaboration (it restarts its AR
+  without it). Every device already places everyone's chameleons from where they are
+  relative to the host's reference point (since v6.8), so nothing changes in where they
+  appear. What's lost is ARKit sharing guests' anchors directly between guests, which
+  only ever added a little precision once a guest-to-guest merge had happened.
+
+**Not seen on devices yet.** The changed files pass a syntax check; they haven't been
+built in Xcode or played. To test, with two or three devices:
+1. Host on the device that has been in the room longest (the iPad, if there is one).
+2. On the sync screen, the host looks slowly round where people will hide until "Look
+   around slowly first" goes.
+3. Guests stand next to the host and point where the host points. Each should show
+   "Getting Ana's room…", then a tick a few seconds after.
+4. If a guest isn't ticked after 30 seconds, tap Try again, still pointing where the host
+   points.
+5. Hide one chameleon on a guest. It should be in the same real spot on every device.
+
+### Covering the camera showed every chameleon
+
+With a hand over the camera the picture turns into the dark red glow of the hand, and the
+chameleons, still in the room's colours, showed as clean outlines against it (playtest
+screenshot): cover the lens for a second and you could see where everything was. Nothing
+caught it. Hiding behind real things comes from the depth sensor, and the screenshot has
+them drawn over the hand; poor tracking hides them only after a second, on purpose (see
+v7.2).
+
+Now the game looks at each camera picture (`Core/LensCover.swift`). A picture that is dark
+even with the exposure turned all the way up, and smooth all over with no edges anywhere,
+means something is on the lens. Within a few frames every chameleon goes, taps don't
+count, the chameleons stop taking colours from the picture (or they'd come back
+hand-coloured), and the hint says "Camera covered". They come back 0.6 s after the picture
+clears, once the exposure has settled, fading in as after lost tracking. In Swarm, Squad
+and Paint & Hide.
+- Tested in Tools/coretest with drawn pictures: a hand's glow, face down on a table, and a
+  hand with light coming in down one side count as covered; a dim room, a blank wall close
+  up and a dark floor close up don't; and the timing.
+- Not seen on a device. The limits (darker than 0.18 on average, under 3.5% of neighbouring
+  cells with an edge between them) come from the screenshot, read by eye. The diagnostics
+  overlay now shows the camera picture's brightness and edges, so covering the camera, a
+  dim room and a blank wall close up would show whether they need moving.
+- A finger over part of the lens, with the rest of the room still in view, isn't covered.
+  A chameleon under the finger can still show there.
+
 ## v7.9: designed like the games it sits next to
 
 A design pass against Apple's guidelines for games and against how the best-loved party
@@ -790,8 +868,9 @@ find each other on the local network (or Bluetooth) with MultipeerConnectivity, 
    only the host gets controls, so a guest is never shown chips and tiles that look tappable but aren't (v6.5).
    Guests feel a tick when the host changes something.
 3. **Sync up.** Everyone stands by the host and points where the host points. The host's device drops a reference
-   point in the room; ARKit's collaborative session merges each device's map with the host's, and a device that has
-   the host's reference point is synced (a tick by its name). Once everyone is, hiding starts by itself. From then
+   point in the room and sends its map of the room, with the point in it, to each guest, which finds its place in
+   it (v8.0; before that, ARKit's collaborative session had to merge each device's map with the host's, which still
+   runs until the map arrives). A device that has the host's reference point is synced (a tick by its name). Once everyone is, hiding starts by itself. From then
    on a chameleon hidden on one device appears in the same real spot on all of them. (Until v6.8 every device had to
    merge with every other one: see v6.8.)
 4. **Hide**, against a gold clock, with the same aim-and-drop as Swarm. Nobody sees anyone else's chameleons yet.

@@ -951,6 +951,67 @@ do {
     check(!starting.hidden, "but once it's tracking at all, a hider sees what they drop")
 }
 
+section("A covered camera")
+do {
+    let columns = 24, rows = 18
+    func grid(_ value: (Int, Int) -> Float) -> [Float] {
+        var cells: [Float] = []
+        for row in 0..<rows { for column in 0..<columns { cells.append(value(column, row)) } }
+        return cells
+    }
+    func reading(_ cells: [Float]) -> LensCover.Reading { LensCover.reading(grid: cells, columns: columns, rows: rows)! }
+    // A little grain on every cell, as a real picture has after averaging.
+    func grain(_ column: Int, _ row: Int) -> Float { Float((column * 7 + row * 13) % 5) * 0.001 }
+
+    // A hand over the lens: a dark red glow, brightest in the middle (the playtest screenshot).
+    let hand = grid { c, r in
+        let dx = (Float(c) - 11.5) / 12, dy = (Float(r) - 8.5) / 9
+        return 0.03 + 0.07 * max(0, 1 - (dx * dx + dy * dy) / 2) + grain(c, r)
+    }
+    check(LensCover.looksCovered(reading(hand)), "a hand over the camera looks covered")
+    check(LensCover.looksCovered(reading(grid { c, r in 0.01 + grain(c, r) })), "so does the iPad face down on a table")
+    let leaky = grid { c, r in r == 0 ? 0.5 : hand[r * columns + c] }
+    check(LensCover.looksCovered(reading(leaky)), "and a hand with light coming in down one side")
+
+    // A dim room: things of different darkness, with edges between them.
+    let dim = grid { c, r in
+        var v: Float = 0.1
+        if c > 3 && c < 10 && r > 8 { v = 0.05 }          // a sofa
+        if c > 14 && c < 18 && r > 2 && r < 9 { v = 0.22 } // a picture on the wall
+        if c > 19 { v = 0.14 }                             // a door
+        if r > 15 { v = 0.07 }                             // the floor
+        return v + grain(c, r)
+    }
+    let dimReading = reading(dim)
+    check(dimReading.brightness < LensCover.darkerThan && !LensCover.looksCovered(dimReading),
+          String(format: "a dim room is dark but has edges, so it's clear (%.0f%% edges)", dimReading.edges * 100))
+    check(!LensCover.looksCovered(reading(grid { c, r in 0.5 + Float(c) * 0.004 + grain(c, r) })),
+          "a blank wall close up has no edges but isn't dark once the exposure adjusts")
+    check(!LensCover.looksCovered(reading(grid { c, r in 0.3 + Float((c * 3 + r) % 4) * 0.02 })),
+          "nor is a dark floor close up")
+
+    // Timing, at 60 frames a second.
+    var lens = LensCover()
+    let covered = reading(hand), clear = reading(dim)
+    var t = 0.0
+    func feed(_ r: LensCover.Reading, for seconds: Double) {
+        let end = t + seconds
+        while t < end - 1e-9 { lens.update(r, time: t); t += 1.0 / 60 }
+    }
+    feed(clear, for: 1)
+    feed(covered, for: 2.0 / 60)
+    check(!lens.covered, "one dark frame or two isn't enough")
+    feed(covered, for: 3.0 / 60)
+    check(lens.covered, "a few frames of it and the chameleons go (under a tenth of a second)")
+    feed(clear, for: 1.0 / 60)
+    feed(covered, for: 0.5)
+    check(lens.covered, "a single clear-looking frame while covered changes nothing")
+    feed(clear, for: 0.3)
+    check(lens.covered && !lens.looksCoveredNow, "uncovered: they stay hidden while the exposure comes back down")
+    feed(clear, for: 0.4)
+    check(!lens.covered, "then they're back")
+}
+
 section("Swarm's difficulty")
 do {
     let easy = HuntDifficulty.easy, medium = HuntDifficulty.medium, hard = HuntDifficulty.hard

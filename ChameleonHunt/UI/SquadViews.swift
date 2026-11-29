@@ -747,6 +747,8 @@ private struct SquadSyncHUD: View {
     ]
 
     private var synced: Bool { squad.state.synced.contains(squad.me.id) }
+    /// Host: ARKit has seen enough of the room to make a map to send (v8.0).
+    private var roomLearnt: Bool { ar.hasLearntRoom }
     /// Everyone only has to line up with the host (see SquadGame.checkSynced).
     private var detail: String {
         squad.isHost ? "Everyone points where you're pointing" : "Stand by \(squad.hostName). Point where they point."
@@ -762,6 +764,12 @@ private struct SquadSyncHUD: View {
                     let waited = context.date.timeIntervalSince(since)
                     if let hint = ar.trackingHint {
                         CamHint(text: hint)
+                    } else if squad.isHost, !roomLearnt {
+                        // The host's map is what everyone syncs from (v8.0): it has to
+                        // have seen the room before there's one to send.
+                        CamHint(text: "Look around slowly first", systemImage: "arrow.triangle.2.circlepath")
+                    } else if !squad.isHost, !synced, !ar.hasHostMap {
+                        CamHint(text: "Getting \(squad.hostName)'s room…", systemImage: "arrow.down.circle.fill")
                     } else if synced, !allSynced {
                         CamHint(text: squad.isHost ? "Keep pointing there" : "Synced · waiting for the others",
                                 systemImage: "checkmark.circle.fill", tint: Hunt.limeLip)
@@ -773,6 +781,23 @@ private struct SquadSyncHUD: View {
                     }
                 }
                 Spacer()
+                if !squad.isHost, !synced, ar.hasHostMap {
+                    // Taking a while: match the host's room afresh (it may have arrived while
+                    // pointing somewhere else entirely).
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        if context.date.timeIntervalSince(since) > 30 {
+                            Button {
+                                since = Date()
+                                ar.retryHostMap()
+                            } label: {
+                                Label("Try again", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(.huntSecondary)
+                            .transition(.opacity)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
             }
             .padding(Hunt.gutter)
             if allSynced {

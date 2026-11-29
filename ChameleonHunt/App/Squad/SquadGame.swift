@@ -78,6 +78,10 @@ final class SquadGame: ObservableObject {
     private var hostTimer: Task<Void, Never>?
     /// Sending the room map round, on the device that makes it.
     private var mappingTask: Task<Void, Never>?
+    /// Host, while syncing: sending its map of the room to anyone still syncing (v8.0).
+    private var syncMapSharing: Task<Void, Never>?
+    /// Guest: the host's map, when it arrived before this device had started syncing.
+    private var earlyHostMap: Data?
     private var lastMapTriangles = 0
     private var skinsSent: Set<UUID> = []
     private var cancellables: Set<AnyCancellable> = []
@@ -226,6 +230,9 @@ final class SquadGame: ObservableObject {
         autoPlaceTask = nil
         autoPlacing = false
         stopMapping()
+        syncMapSharing?.cancel()
+        syncMapSharing = nil
+        earlyHostMap = nil
         if isHost, state.players.count > 1 {
             // Tell everyone it's on purpose, so they don't wait for us to come back.
             link.send(.bye)
@@ -505,6 +512,14 @@ final class SquadGame: ObservableObject {
     private func receivedResource(_ name: String, _ data: Data) {
         if name == "room" {
             ar.receiveRoom(data)
+        } else if name == Self.syncMapName {
+            // The host's map, to sync from. It can beat the "sync up" message here.
+            guard !isHost else { return }
+            if state.phase == .syncing, ar.squadMode {
+                ar.joinHostMap(data)
+            } else if state.phase == .lobby || state.phase == .results {
+                earlyHostMap = data
+            }
         } else if name.hasPrefix("skin:"), let id = UUID(uuidString: String(name.dropFirst(5))) {
             ar.scatter.applySkin(id, jpeg: data)
         }
@@ -644,8 +659,17 @@ final class SquadGame: ObservableObject {
                 ar.clearSquadRound()
             }
             skinsSent = []
+            if isHost {
+                shareMapForSync()
+            } else if let early = earlyHostMap {
+                earlyHostMap = nil
+                ar.joinHostMap(early)
+            }
             checkSynced()
         case .hiding:
+            syncMapSharing?.cancel()
+            syncMapSharing = nil
+            earlyHostMap = nil
             ar.beginSquadHiding(canHide: canHide)
             if isMapping { startMapping() }
             watchHideClock()
@@ -712,8 +736,8 @@ final class SquadGame: ObservableObject {
     }
 
     /// Synced once this device shares the host's reference point in the room: the host as
-    /// soon as it has put it down, a guest once its map has merged with the host's and the
-    /// point has arrived. Only with the host — it used to be with every other device, which
+    /// soon as it has put it down, a guest once it has found its place in the map the host
+    /// sends (v8.0), or its own map has merged with the host's, and the point has arrived. Only with the host — it used to be with every other device, which
     /// with four players meant twelve merges and a lot of pointing at the same bookshelf.
     private func checkSynced() {
         guard state.phase == .syncing, !state.synced.contains(me.id), ar.squadOrigin != nil else { return }
@@ -735,6 +759,28 @@ final class SquadGame: ObservableObject {
                 await self.sendRoomMap(onlyIfGrown: !first)
                 first = false
                 try? await Task.sleep(for: .seconds(15))
+            }
+        }
+    }
+
+    static let syncMapName = "syncmap"
+
+    /// Host, while syncing: sends its map of the room, with the shared reference point in
+    /// it, to everyone, as soon as ARKit has one, then again every few seconds while anyone
+    /// is still syncing (bigger each time, as the host looks around). Each guest finds its
+    /// place in it (ARSessionController.joinHostMap); see there for why.
+    private func shareMapForSync() {
+        syncMapSharing?.cancel()
+        syncMapSharing = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.state.phase == .syncing else { break }
+                let waiting = self.state.players.contains { !self.state.synced.contains($0.id) }
+                if waiting, let data = await self.ar.hostRoomMapData() {
+                    self.link.sendResource(data, named: Self.syncMapName)
+                    try? await Task.sleep(for: .seconds(10))
+                } else {
+                    try? await Task.sleep(for: .seconds(1))
+                }
             }
         }
     }

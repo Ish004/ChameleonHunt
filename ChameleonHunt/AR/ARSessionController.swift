@@ -391,6 +391,9 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         arView.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
         sessionID = arView.session.identifier
         forgetHuntMap(sessionRestarted: true)
+        lensCover.reset()
+        lensReading = nil
+        coverFade = 1
         hideAnchor = nil
         worldMap = nil
         previousCameraTransform = nil
@@ -506,6 +509,17 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
     @Published private(set) var squadOrigin: simd_float4x4?
     private var squadOriginID: UUID?
     private static let originPrefix = "squad-origin:"
+    /// Guest: the host's map of the room is loaded and ARKit is matching the camera
+    /// against it (v8.0). The reference point in that map only counts once it has: until
+    /// then the map's coordinates mean nothing in this room.
+    @Published private(set) var joiningHostMap = false
+    /// Guest: the host's map has arrived (at least once) this sync.
+    @Published private(set) var hasHostMap = false
+    /// ARKit has seen enough of the room to make a map of it (to share, when hosting).
+    var hasLearntRoom: Bool { mappingStatus == .extending || mappingStatus == .mapped }
+    private var hostMapData: Data?
+    private var hostMapLoadedAt: Date?
+    private var hostMapSawRelocalizing = false
     /// Others' chameleons placed from their spot because the owner's own anchor hasn't
     /// reached this device (its map hasn't merged with theirs); moved onto the anchor,
     /// which is a little more precise close up, when it arrives.
@@ -533,6 +547,11 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
     private var trackingFade: Float = 1
     private var trackingGuard = TrackingGuard()
     private var lastFadeTime: TimeInterval = 0
+    /// Something over the camera (a hand, a finger, a table): the chameleons go at once and
+    /// learn nothing from the picture until it has been clear a moment (LensCover).
+    private var lensCover = LensCover()
+    private var lensReading: LensCover.Reading?
+    private var coverFade: Float = 1
     /// ARKit's map of the room, saved while a hunt's chameleons are where they should be:
     /// what the device matches the camera against to find its place again after it's
     /// been blind long enough to have been moved (refindRoom).
@@ -566,6 +585,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         squadDetails = [:]
         squadOrigin = nil
         squadOriginID = nil
+        forgetHostMap()
         placedFromSpot = []
         settleOffsets = [:]
         squadGaveUp = false
@@ -586,6 +606,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         squadIsHost = false
         squadOrigin = nil
         squadOriginID = nil
+        forgetHostMap()
         placedFromSpot = []
         settleOffsets = [:]
         tags.clear()
@@ -597,7 +618,8 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
 
     /// ARKit map data from another device.
     func receiveCollaboration(_ data: Data) {
-        guard squadMode,
+        // A guest that joined from the host's map runs without collaboration (joinHostMap).
+        guard squadMode, configuration?.isCollaborationEnabled == true,
               let collaboration = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARSession.CollaborationData.self,
                                                                          from: data) else { return }
         arView.session.update(with: collaboration)
@@ -706,6 +728,101 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         }
     }
 
+    // MARK: - Joining the host's room (v8.0)
+    //
+    // Syncing used to rest entirely on ARKit's collaborative session: every device streams
+    // pieces of its map to the host's and back until the two merge, and a guest counted as
+    // synced when the host's reference point arrived that way. It often never did. The
+    // point is dropped the moment the host starts, usually before anyone else's session
+    // exists, and a merge needs both devices to have seen enough of the same view while the
+    // pieces trickle in. Now the host also sends its whole map, reference point inside, as
+    // one file (Apple's own multiplayer sample does it this way), and the guest starts
+    // from it: ARKit then only has to recognise the room, the same matching Paint & Hide
+    // uses to find its hiding spot again. The collaborative merge still runs until the map
+    // arrives, so whichever succeeds first counts.
+
+    /// Host: its map of the room, with the shared reference point in it, packed to send
+    /// to anyone still syncing. Nil until ARKit has seen enough of the room to make one.
+    func hostRoomMapData() async -> Data? {
+        guard squadMode, squadIsHost, let originID = squadOriginID,
+              let status = arView.session.currentFrame?.worldMappingStatus,
+              status == .extending || status == .mapped else { return nil }
+        let result: UncheckedSendable<ARWorldMap?> = await withCheckedContinuation { continuation in
+            // @Sendable: ARKit answers on its own queue.
+            arView.session.getCurrentWorldMap { @Sendable map, _ in
+                continuation.resume(returning: UncheckedSendable(value: map))
+            }
+        }
+        guard let map = result.value, map.anchors.contains(where: { $0.identifier == originID }) else { return nil }
+        // Only the reference point: the rest (on a LiDAR device, every piece of its 3D scan)
+        // would make the file many times bigger, and the guest builds its own anyway.
+        map.anchors = map.anchors.filter { $0.identifier == originID }
+        return try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true)
+    }
+
+    /// Guest: the host's map arrived. Start again from it, unless this device has synced
+    /// already, or is matching an earlier one that hasn't had long enough.
+    func joinHostMap(_ data: Data) {
+        guard squadMode, !squadIsHost, squadOrigin == nil else { return }
+        hostMapData = data
+        if joiningHostMap, let since = hostMapLoadedAt, Date().timeIntervalSince(since) < 15 { return }
+        loadHostMap()
+    }
+
+    /// Guest: start matching the host's map afresh (the sync screen's Try again).
+    func retryHostMap() {
+        guard squadMode, !squadIsHost, squadOrigin == nil, hostMapData != nil else { return }
+        loadHostMap()
+    }
+
+    private func loadHostMap() {
+        guard let data = hostMapData,
+              let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data),
+              let base = configuration, let next = base.copy() as? ARWorldTrackingConfiguration else { return }
+        // A plain session from the host's map, as Paint & Hide runs one: chameleons travel
+        // as spots from the reference point, so the collaborative merge isn't needed now.
+        next.isCollaborationEnabled = false
+        if let kept = next.copy() as? ARWorldTrackingConfiguration { configuration = kept }
+        next.initialWorldMap = map
+        hostMapSawRelocalizing = false
+        hostMapLoadedAt = Date()
+        joiningHostMap = true
+        if !hasHostMap { hasHostMap = true }
+        arView.session.run(next, options: [.resetTracking, .removeExistingAnchors])
+        sessionID = arView.session.identifier
+        previousCameraTransform = nil
+        cameraMotion = 0
+    }
+
+    /// Each frame while joining: once ARKit has been through relocalizing and come out
+    /// tracking normally, the camera has matched the host's room, and the reference point
+    /// from the map is in its real place here. (Before that, "normal" only means a new,
+    /// unrelated set of coordinates: Paint & Hide learnt that the hard way.)
+    private func followHostMapJoin(_ frame: ARFrame) {
+        guard joiningHostMap else { return }
+        switch frame.camera.trackingState {
+        case .limited(.relocalizing):
+            hostMapSawRelocalizing = true
+        case .normal where hostMapSawRelocalizing:
+            guard let origin = frame.anchors.first(where: { $0.name?.hasPrefix(Self.originPrefix) == true }) else { return }
+            joiningHostMap = false
+            squadOriginID = origin.identifier
+            squadOrigin = origin.transform
+            replaceFromSpots()
+            placeRoomMap()
+        default:
+            break
+        }
+    }
+
+    private func forgetHostMap() {
+        joiningHostMap = false
+        hasHostMap = false
+        hostMapData = nil
+        hostMapLoadedAt = nil
+        hostMapSawRelocalizing = false
+    }
+
     /// Where someone else's chameleon is in this device's world: its owner's anchor if
     /// that has arrived, otherwise its spot from the host's reference point.
     private func placement(for chameleon: SquadChameleon) -> simd_float4x4? {
@@ -787,7 +904,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         let eye = camera.translation
         let forward = -simd_normalize(camera.zAxis)
         var list: [ChameleonTags.Tag] = []
-        if trackingFade > 0.5 {
+        if trackingFade * coverFade > 0.5 {
             for actor in scatter.actors where (actor.isMarked || actor.shownAsMine) && !actor.suppressed {
                 guard let details = squadDetails[actor.id] else { continue }
                 let g = actor.geometry
@@ -879,6 +996,9 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
                 continue
             }
             if anchor.name?.hasPrefix(Self.originPrefix) == true {
+                // From the host's map, before this device has matched the room: where it says
+                // it is means nothing yet (followHostMapJoin takes it once matched).
+                if joiningHostMap { continue }
                 // The host's reference point: here once this device has synced with the host.
                 guard squadOriginID == nil || squadOriginID == anchor.identifier else { continue }
                 squadOriginID = anchor.identifier
@@ -969,10 +1089,13 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
 
     /// Puts a received map into this device's coordinates, once its anchor has arrived.
     private func placeRoomMap() {
+        // A device that joined from the host's map may know the reference point under
+        // another identifier; the map is measured from it all the same (the mapper is
+        // always synced by the time it sends one).
         guard let mesh = pendingRoom,
-              let anchor = arView.session.currentFrame?.anchors.first(where: { $0.identifier == mesh.anchor }) else { return }
+              let anchorToWorld = arView.session.currentFrame?.anchors.first(where: { $0.identifier == mesh.anchor })?.transform
+                ?? squadOrigin else { return }
         pendingRoom = nil
-        let anchorToWorld = anchor.transform
         Task {
             let (map, world) = await Task.detached(priority: .utility) { () -> (TriangleBVH, (v0: [Vec3], v1: [Vec3], v2: [Vec3])) in
                 let world = (v0: mesh.v0.map { anchorToWorld.transformPoint($0) },
@@ -1869,8 +1992,9 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
             // Swarm and Squad take a tap the same way: the same reach for the difficulty,
             // and a tap on one that's already lit up (found, or your own) is neither a
             // find nor a miss.
-            // Nothing counts while the chameleons are hidden for lost tracking.
-            guard mode == .hunting, !trackingGuard.hidden else { return }
+            // Nothing counts while the chameleons are hidden for lost tracking or a
+            // covered camera.
+            guard mode == .hunting, !trackingGuard.hidden, !lensCover.covered else { return }
             let point = gesture.location(in: arView)
             let reach = CGFloat(huntDifficulty.tapReach)
             if squadMode, let lock = squadTapLock, Date() < lock {
@@ -1887,7 +2011,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
             }
             return
         }
-        guard mode == .hunting, characterStatus == .visible else { return }
+        guard mode == .hunting, characterStatus == .visible, !lensCover.covered else { return }
         if hitsCharacter(near: gesture.location(in: arView)) {
             setMode(.showing)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -2157,6 +2281,32 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         }
     }
 
+    // MARK: - A covered camera
+
+    /// Each frame while there are chameleons to show: is anything of the room in view?
+    /// (LensCover has why.) Hides them at once when it isn't; brings them back gently.
+    private func watchLens(_ frame: ARFrame) {
+        let dt = Float(min(max(frame.timestamp - lastCoverTime, 0), 0.1))
+        lastCoverTime = frame.timestamp
+        guard mode == .showing || mode == .hunting || (mode == .placing && scatterMode),
+              let grid = CameraColorSampler.brightnessGrid(from: frame, columns: Self.lensColumns, rows: Self.lensRows),
+              let reading = LensCover.reading(grid: grid, columns: Self.lensColumns, rows: Self.lensRows) else {
+            if lensCover.covered { lensCover.reset() }
+            coverFade = 1
+            return
+        }
+        lensReading = reading
+        if lensCover.update(reading, time: frame.timestamp) {
+            coverFade = 0
+        } else {
+            coverFade += (1 - coverFade) * min(1, dt * 6)
+        }
+    }
+
+    private static let lensColumns = 24
+    private static let lensRows = 18
+    private var lastCoverTime: TimeInterval = 0
+
     // MARK: - Keeping its place in the room
 
     /// Each frame, in Swarm and Squad: whether the chameleons can be shown, and whether
@@ -2295,9 +2445,11 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
 
     private func handle(_ frame: ARFrame) {
         guardTracking(frame)
+        watchLens(frame)
         updateTrackingHint(frame.camera.trackingState)
         if frame.worldMappingStatus != mappingStatus { mappingStatus = frame.worldMappingStatus }
         maintainSquadOrigin(frame)
+        followHostMapJoin(frame)
         updateTags(frame)
 
         switch mode {
@@ -2387,7 +2539,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         }
         let difficulty = activeDifficulty
         for actor in actors {
-            var fade: Float = scatterMode ? trackingFade : 1
+            var fade: Float = (scatterMode ? trackingFade : 1) * coverFade
             var camouflage: Float = 1
             var tell: Float = 0
             let own = squadMode && actor.owner == squadMe
@@ -2450,7 +2602,8 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         // what the camera sees right now. The nearest first: they're the ones being
         // looked at, and each takes a few milliseconds.
         let interval = mode == .hunting ? difficulty.refreshInterval : HuntDifficulty.easy.refreshInterval
-        guard !livingFrameInFlight, frame.timestamp - lastLivingTime > interval else { return }
+        // Nothing to learn from a covered camera: that's a hand, not what's behind them.
+        guard !lensCover.covered, !livingFrameInFlight, frame.timestamp - lastLivingTime > interval else { return }
         let living = actors.filter {
             $0.effectiveLivingStrength > 0.02 && !$0.isMarked && !$0.suppressed && !$0.shownAsMine
                 && !$0.isRefreshingSkin && $0.isOnScreen(in: arView)
@@ -2505,7 +2658,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
 
     /// Nudges the paint's brightness and color toward what the camera sees right now.
     private func updateLighting(_ frame: ARFrame) {
-        guard characterStatus == .visible, !scatterMode, let hideScene else { return }
+        guard characterStatus == .visible, !scatterMode, !lensCover.covered, let hideScene else { return }
         guard lightingMatchEnabled else {
             // The shine measurement rides on the lighting match; without it, no boost.
             presenter.actor?.viewDependence = 0
@@ -2521,6 +2674,9 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
     private func updateDiagnostics(_ frame: ARFrame) {
         var lines: [String] = []
         lines.append("Build \(AppVersion.label)")
+        if let lensReading {
+            lines.append("Camera picture: brightness \(String(format: "%.3f", lensReading.brightness)) · edges \(String(format: "%.1f", lensReading.edges * 100))% · \(lensCover.covered ? "covered" : "clear")")
+        }
         lines.append("Tracking: \(Self.describe(frame.camera.trackingState)) · map: \(Self.describe(frame.worldMappingStatus)) · saved map: \(worldMap == nil ? "no" : "yes")")
         if scatterMode {
             lines.append("Hunt map: \(huntMap == nil ? "none" : "saved") · chameleons \(trackingGuard.hidden ? "hidden (tracking)" : "shown")\(isRefindingRoom ? " · finding the room again" : "") · \(activeDifficulty.title)")
@@ -2640,6 +2796,11 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
     private func updateTrackingHint(_ state: ARCamera.TrackingState) {
         if case .normal = state { trackingIsNormal = true } else { trackingIsNormal = false }
         let hint: String?
+        if lensCover.covered && lensCover.looksCoveredNow {
+            // Whatever ARKit makes of it, this is the reason.
+            if trackingHint != "Camera covered" { trackingHint = "Camera covered" }
+            return
+        }
         switch state {
         case .normal: hint = nil
         case .notAvailable: hint = "Starting the camera…"
@@ -2650,7 +2811,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
             case .insufficientFeatures: hint = "Not enough detail here"
             case .relocalizing:
                 hint = isRefindingRoom ? "Look around · finding the room again"
-                                       : characterStatus == .locating ? nil : "Finding your place…"
+                                       : joiningHostMap || characterStatus == .locating ? nil : "Finding your place…"
             @unknown default: hint = "Hold steady"
             }
         }
