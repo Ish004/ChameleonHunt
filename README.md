@@ -965,7 +965,7 @@ The paint studio also has a **demo room** that needs no LiDAR (see below).
 ## Run it on the iPad
 
 ```bash
-open /Users/ish/Downloads/Sendy-main/ChameleonHunt/ChameleonHunt.xcodeproj
+open ~/Documents/ADA/ChameleonHunt/ChameleonHunt.xcodeproj
 ```
 
 1. Plug in the iPad, unlock it, tap **Trust**.
