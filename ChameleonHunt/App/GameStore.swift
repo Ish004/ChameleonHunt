@@ -320,7 +320,7 @@ final class GameStore: ObservableObject {
                 let cropped = SceneExtraction.crop(v0: capture.worldV0, v1: capture.worldV1, v2: capture.worldV2,
                                                    anchorToWorld: capture.anchorToWorld)
                 var environment = EnvironmentGeometry(v0: cropped.v0, v1: cropped.v1, v2: cropped.v2)
-                await self?.setProcessing("Remembering the colours…", 0)
+                await self?.setProcessing("Saving the colours…", 0)
                 KeyframeBaker.bake(&environment, keyframes: capture.keyframes,
                                    worldToAnchor: capture.anchorToWorld.inverse) { progress in
                     Task { @MainActor in self?.processingProgress = progress }
@@ -330,7 +330,7 @@ final class GameStore: ObservableObject {
                 let scene = HideScene(environment: environment, anchorToWorld: capture.anchorToWorld,
                                       surface: capture.surface, viewpoints: viewpoints, isDemo: false)
 
-                await self?.setProcessing("Waking the chameleon up…", 1)
+                await self?.setProcessing("Getting the chameleon ready…", 1)
                 return ScanResult(scene: scene, geometry: CharacterGeometry.build(from: CharacterShape.build(pose)))
             }.value
 
@@ -340,7 +340,7 @@ final class GameStore: ObservableObject {
 
     func openDemo(surface: SurfaceKind, pose: CharacterPose? = nil) {
         phase = .processing
-        processingMessage = "Setting up the demo room…"
+        processingMessage = "Opening the practice room…"
         processingProgress = 1
         let chosenPose = pose ?? (surface == .wall ? .clinging : .standing)
         Task {
@@ -886,7 +886,7 @@ final class GameStore: ObservableObject {
             case "scanning": ar.debugScanProgress(0.42); phase = .scanning
             case "scanStuck": ar.debugScanProgress(0.2, stalled: true); phase = .scanning
             case "processing":
-                processingMessage = "Remembering the colours…"; processingProgress = 0.45; phase = .processing
+                processingMessage = "Saving the colours…"; processingProgress = 0.45; phase = .processing
             case "countdown":
                 phase = .seeking; countdown = 2
             case "clue":

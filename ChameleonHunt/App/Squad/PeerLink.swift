@@ -163,9 +163,11 @@ final class PeerLink: NSObject, ObservableObject {
     // MARK: - Sending
 
     /// A game message. Guests can only talk to the host; the host to anyone.
-    func send(_ message: SquadMessage, to peers: [MCPeerID]? = nil) {
+    /// `reliable: false` for a stream where a late one is no use (the host's screen while
+    /// syncing): it can be dropped instead of holding up the rest.
+    func send(_ message: SquadMessage, to peers: [MCPeerID]? = nil, reliable: Bool = true) {
         guard let body = try? JSONEncoder().encode(message) else { return }
-        send(kind: .message, body: body, to: peers, reliable: true)
+        send(kind: .message, body: body, to: peers, reliable: reliable)
     }
 
     /// ARKit's map updates. The critical ones must arrive; the rest can be dropped.

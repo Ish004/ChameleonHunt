@@ -1097,6 +1097,141 @@ do {
     check(!hold.hides && hold.fade > 0.9, "then back")
 }
 
+section("Syncing from the host's screen")
+do {
+    // A guest's room is the host's turned 37° and moved: what the line-up has to find.
+    let trueYaw: Float = 37 * .pi / 180
+    let trueShift = Vec3(1.2, -0.3, 2.5)
+    let truth = SquadAlignment.Result(yaw: trueYaw, shift: trueShift, spread: 0, misfit: 0, count: 0)
+    func wobble(_ i: Int, _ size: Float) -> Float { Float((i * 7919) % 101 - 50) / 50 * size }
+    func sightings(sweep: Float, count: Int, facingNoise: Float = 0.05, pointNoise: Float = 0.003) -> [SquadAlignment.Sighting] {
+        (0..<count).map { i in
+            let t = Float(i) / Float(max(count - 1, 1))
+            let host = Vec3(-sweep / 2 + sweep * t, 1.4 + wobble(i, 0.02), 0.5 + 0.1 * t)
+            let turn = 0.2 * (t - 0.5)
+            let hostFacing = simd_normalize(Vec3(sin(turn), 0.1, cos(turn)))
+            let guest = truth.apply(host) + Vec3(wobble(i, pointNoise), wobble(i + 3, pointNoise), wobble(i + 5, pointNoise))
+            let guestFacing = simd_normalize(truth.hostToGuest.transformDirection(hostFacing)
+                                             + Vec3(wobble(i + 11, facingNoise), 0, wobble(i + 13, facingNoise)))
+            return .init(host: host, hostFacing: hostFacing, guest: guest, guestFacing: guestFacing)
+        }
+    }
+    func degrees(_ r: Float) -> Float { abs(r) * 180 / .pi }
+    let far = Vec3(3, 0.2, -2.5)   // a chameleon four metres away
+
+    check(degrees(SquadAlignment.yaw(from: Vec3(1, 0, 0), to: truth.hostToGuest.transformDirection(Vec3(1, 0, 0))) - trueYaw) < 0.01,
+          "the turn between two directions is measured the way the line-up applies it")
+
+    let swept = SquadAlignment.solve(sightings(sweep: 0.5, count: 40))!
+    check(degrees(swept.yaw - trueYaw) < 1 && simd_distance(swept.shift, trueShift) < 0.02
+            && simd_distance(swept.apply(far), truth.apply(far)) < 0.06,
+          String(format: "the host moves its screen half a metre: the turn to %.2f°, a chameleon 4 m away within %.0f mm",
+                 degrees(swept.yaw - trueYaw), simd_distance(swept.apply(far), truth.apply(far)) * 1000))
+    let still = SquadAlignment.solve(sightings(sweep: 0, count: 40))!
+    check(degrees(still.yaw - trueYaw) < 4,
+          String(format: "held still, the way the screen faces still gives the turn, to %.1f°", degrees(still.yaw - trueYaw)))
+    check(SquadAlignment.solve(sightings(sweep: 0.5, count: 8)) == nil, "a handful of sightings isn't enough to go on")
+
+    var withSlips = sightings(sweep: 0.5, count: 40)
+    for i in [5, 17, 29] { withSlips[i].guest += Vec3(0.3, 0, -0.2) }
+    let cleaned = SquadAlignment.solve(withSlips)!
+    check(simd_distance(cleaned.apply(far), truth.apply(far)) < 0.08 && cleaned.count == 37,
+          "three sightings the camera got wrong are left out")
+
+    let sample = SquadScreenSample(time: Date(timeIntervalSince1970: 1_800_000_000), middle: [1, 2, 3], facing: [0, 0, 1],
+                                   width: 0.07, origin: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+    let sent = try! JSONEncoder().encode(SquadMessage.screen(sample))
+    if case .screen(let back) = try! JSONDecoder().decode(SquadMessage.self, from: sent) {
+        check(back == sample && back.middlePoint == Vec3(1, 2, 3), "the host's screen goes over the network and back intact")
+    } else {
+        check(false, "the host's screen goes over the network and back intact")
+    }
+
+    // The pattern the guests look for.
+    let pixels = SyncPattern.pixels
+    var ink = 0, white = 0, edges = 0
+    for y in 0..<SyncPattern.height {
+        for x in 0..<SyncPattern.width {
+            let i = (y * SyncPattern.width + x) * 4
+            let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
+            if r < 60 && g < 40 && b < 80 { ink += 1 }
+            if r == 255 && g == 255 && b == 255 { white += 1 }
+            if x > 0 {
+                let j = i - 4
+                if abs(r - Int(pixels[j])) + abs(g - Int(pixels[j + 1])) + abs(b - Int(pixels[j + 2])) > 120 { edges += 1 }
+            }
+        }
+    }
+    let total = Float(SyncPattern.width * SyncPattern.height)
+    var emptyBlocks = 0, blocks = 0
+    for by in stride(from: 30, to: SyncPattern.height - 70, by: 40) {
+        for bx in stride(from: 30, to: SyncPattern.width - 70, by: 40) {
+            blocks += 1
+            var allWhite = true
+            for y in by..<(by + 40) where allWhite {
+                for x in bx..<(bx + 40) where pixels[(y * SyncPattern.width + x) * 4] != 255 || pixels[(y * SyncPattern.width + x) * 4 + 1] != 255 {
+                    allWhite = false
+                    break
+                }
+            }
+            if allWhite { emptyBlocks += 1 }
+        }
+    }
+    check(pixels.count == SyncPattern.width * SyncPattern.height * 4 && SyncPattern.pixels == pixels,
+          "the sync pattern is the same picture every time, so it's never sent")
+    check(Float(white) / total > 0.2 && Float(white) / total < 0.7 && Float(ink) / total > 0.12 && Float(edges) / total > 0.02
+            && emptyBlocks * 5 < blocks,
+          String(format: "and busy everywhere: %.0f%% white, %.0f%% ink, %.1f%% edge pixels, %d of %d patches empty",
+                 Float(white) / total * 100, Float(ink) / total * 100, Float(edges) / total * 100, emptyBlocks, blocks))
+}
+
+section("Others' chameleons on this device's surfaces")
+do {
+    // A wall at z = 0, facing the room (+z).
+    let wall = [SurfaceSnap.Hit(position: Vec3(0.4, 1.3, 0), normal: Vec3(0, 0, 1)),
+                SurfaceSnap.Hit(position: Vec3(0.4, 1.3, 0.3), normal: Vec3(0, 0, -1))]   // the back of a shelf, facing the wall
+    // Clinging to the wall: its "up" out of the wall. Lined up a little out, it hangs 22 cm
+    // into the room, tilted 8°.
+    let tilt = simd_quatf(angle: 8 * .pi / 180, axis: Vec3(1, 0, 0))
+    var floating = simd_float4x4(simd_quatf(angle: .pi / 2, axis: Vec3(1, 0, 0)))
+    floating = simd_float4x4(tilt) * floating
+    floating.columns.3 = SIMD4(0.42, 1.31, 0.22, 1)
+    let fix = SurfaceSnap.correction(for: floating, hits: wall)!
+    let settled = floating * fix
+    check(abs(settled.translation.z) < 0.002 && abs(settled.translation.x - 0.42) < 0.002 && abs(settled.translation.y - 1.31) < 0.002,
+          "a chameleon left hanging 22 cm off a wall is set back on it, where it was along the wall")
+    check(simd_dot(simd_normalize(settled.yAxis), Vec3(0, 0, 1)) > 0.9999, "and turned flush with it")
+    var nudged = floating
+    nudged.columns.3.x += 0.01
+    check(abs((nudged * fix).translation.z) < 0.003, "the correction still holds when ARKit nudges it a centimetre")
+
+    var underShelf = matrix_identity_float4x4
+    underShelf.columns.3 = SIMD4(0, 0.5, 0, 1)
+    check(SurfaceSnap.correction(for: underShelf, hits: [.init(position: Vec3(0, 0.62, 0), normal: Vec3(0, -1, 0))]) == nil,
+          "the underside of a shelf above one on the floor isn't taken for its floor")
+    check(SurfaceSnap.correction(for: underShelf, hits: [.init(position: Vec3(0, 0, 0), normal: Vec3(0, 1, 0))]) == nil,
+          "nor a floor half a metre below (too far: it was hidden on something else)")
+    check(SurfaceSnap.correction(for: underShelf, hits: [.init(position: Vec3(0, 0.501, 0), normal: Vec3(0, 1, 0))]) == matrix_identity_float4x4,
+          "one already on its surface stays as it is")
+}
+
+section("The hint's area")
+do {
+    var inside = true, offMiddle = true, alongSurface = true
+    for i in 0..<400 {
+        let up = simd_normalize(i % 2 == 0 ? Vec3(0, 1, 0) : Vec3(Float(i % 7) - 3, 0.2, 1))
+        let position = Vec3(Float(i % 5), 1, Float(i % 3))
+        let middle = HintZone.middle(for: position, up: up, angle: Float(i) * 0.37, fraction: Float(i % 11) / 10)
+        let d = simd_distance(middle, position)
+        if d > HintZone.radius - 0.2 { inside = false }
+        if d < HintZone.nearest - 0.001 { offMiddle = false }
+        if abs(simd_dot(middle - position, up)) > 0.001 { alongSurface = false }
+    }
+    check(inside, "the chameleon is always well inside the hint's area")
+    check(offMiddle, "and never in its middle, where the arrow leads")
+    check(alongSurface, "the area lies along the surface it's on, a wall as much as a floor")
+}
+
 section("Swarm's difficulty")
 do {
     let easy = HuntDifficulty.easy, medium = HuntDifficulty.medium, hard = HuntDifficulty.hard

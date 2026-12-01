@@ -446,4 +446,6 @@ enum SquadMessage: Codable, Sendable {
     case pong(sent: Date, host: Date)
     /// Host → everyone: leaving on purpose, so don't wait for it to come back.
     case bye
+    /// Host → guests while they sync: where its screen is (v8.2, SquadAlignment).
+    case screen(SquadScreenSample)
 }

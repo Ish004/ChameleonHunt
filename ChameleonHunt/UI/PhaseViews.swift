@@ -613,7 +613,7 @@ struct HowToPlaySheet: View {
         Button {
             if page < pages.count - 1 { withAnimation { page += 1 } } else { dismiss() }
         } label: {
-            Label(page < pages.count - 1 ? "Next" : "Let's play",
+            Label(page < pages.count - 1 ? "Next" : "Play",
                   systemImage: page < pages.count - 1 ? "arrow.right" : "play.fill")
                 .contentTransition(.interpolate)
         }
@@ -644,7 +644,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             FlowChips(values: [true, false], selected: store.hintsOn,
                                       title: { $0 ? "On" : "Off" }) { store.hintsOn = $0 }
-                            Text("There from the start of a hunt. After using it, each find earns half the coins for the rest of that hunt.")
+                            Text("You can use it at any point in a hunt. Each find after that earns half the coins.")
                                 .font(.chat(.subheadline, weight: .bold))
                                 .foregroundStyle(Hunt.muted)
                         }
@@ -657,7 +657,7 @@ struct SettingsView: View {
                     // key on the home screen until v7.9; that corner is the profile now.)
                     section("Paint studio", systemImage: "paintbrush.pointed.fill") {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Practise painting a chameleon into a room, no camera needed.")
+                            Text("Practise painting a chameleon into a room. It doesn't use the camera.")
                                 .font(.chat(.subheadline, weight: .bold))
                                 .foregroundStyle(Hunt.muted)
                             Button {
@@ -981,7 +981,7 @@ struct ScatterHUD: View {
                 } else if ar.isRefindingRoom {
                     PlacementHints(ar: ar, blockedReason: nil)
                 } else if full {
-                    CamHint(text: "That's ten", systemImage: "checkmark.circle.fill", tint: Hunt.limeLip)
+                    CamHint(text: "Ten is the most", systemImage: "checkmark.circle.fill", tint: Hunt.limeLip)
                 } else if !scatter.previewReady && scatter.count > 0 {
                     CamHint(text: "Blending in…", systemImage: "wand.and.stars", tint: Hunt.limeLip)
                 } else {
@@ -1302,6 +1302,33 @@ struct OffscreenArrow: View {
     }
 }
 
+/// The hint's area once it's in view, in Swarm and Squad (HintZone): the one being looked
+/// for is somewhere inside it, never in the middle.
+struct HintArea: View {
+    @ObservedObject var ar: ARSessionController
+
+    var body: some View {
+        ZStack {
+            if let direction = ar.offscreenDirection {
+                OffscreenArrow(direction: direction)
+            }
+            if let circle = ar.hintCircle {
+                Circle()
+                    .fill(Hunt.sun.opacity(0.1))
+                    .overlay(Circle().strokeBorder(Hunt.ink, lineWidth: 9))
+                    .overlay(Circle().strokeBorder(Hunt.sun, style: StrokeStyle(lineWidth: 5, dash: [16, 10])).padding(2))
+                    .frame(width: circle.radius * 2, height: circle.radius * 2)
+                    .position(circle.center)
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: ar.hintCircle == nil)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct DiagnosticsPanel: View {
     @ObservedObject var ar: ARSessionController
 
@@ -1470,7 +1497,7 @@ struct HuntHUD: View {
     private var hintNotice: Notice {
         Notice(title: "Use the hint?",
                message: store.mode == .scatter
-                   ? "An arrow points to the nearest one. For the rest of this hunt, each one you find earns half the coins."
+                   ? "Shows the area the nearest one is in. For the rest of this hunt, each one you find earns half the coins."
                    : "It tells you the pose and the size. Finding it then earns half the coins.",
                systemImage: "lightbulb.fill", tint: Hunt.sun,
                primary: .init(title: "Keep looking"),
@@ -1479,8 +1506,8 @@ struct HuntHUD: View {
 
     var body: some View {
         ZStack {
-            if store.mode == .scatter, let direction = ar.offscreenDirection {
-                OffscreenArrow(direction: direction).allowsHitTesting(false)
+            if store.mode == .scatter {
+                HintArea(ar: ar)
             }
             VStack(alignment: .leading, spacing: 12) {
                 // Same order as every camera screen: the way out first, then the clock.
@@ -1604,7 +1631,7 @@ private struct ClueBanner: View {
     }
 
     private var text: String {
-        if store.mode == .scatter { return ar.hintTargetInView ? "It's in view" : "Follow the arrow" }
+        if store.mode == .scatter { return ar.hintTargetInView ? "It's in the circle" : "Follow the arrow" }
         let size = Int((CharacterPose.nominalHeightMeters * store.ar.characterScale * 100).rounded())
         return "\(store.ar.pose.displayName) · \(size) cm"
     }

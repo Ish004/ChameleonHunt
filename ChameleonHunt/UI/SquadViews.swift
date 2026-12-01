@@ -230,7 +230,7 @@ private struct SquadHomeView: View {
                     // turned off for the game (iOS asks once, and a "Don't Allow" hides
                     // every game nearby without a word).
                     NetworkTip(since: lookingSince, after: 12,
-                               text: "Still nothing? Be on the same Wi-Fi as the host, with Local Network on for the game in Settings.")
+                               text: "Still no games. Join the host's Wi-Fi, and turn on Local Network for the game in Settings.")
                 }
                 .frame(maxWidth: .infinity, minHeight: 220)
                 .huntPanel()
@@ -387,7 +387,7 @@ private struct RoomSupportBadge: View {
              Hunt.paper)
         case .flat:
             // Paper, not sun or a player's colour: those mean time, first place and players.
-            ("square.dashed", "Lite · flat surfaces only", Hunt.paper)
+            ("square.dashed", "Flat surfaces only", Hunt.paper)
         }
         return Label(text, systemImage: symbol)
             .font(.hunt(18, relativeTo: .headline))
@@ -480,7 +480,7 @@ private struct SquadLobbyView: View {
                 .foregroundStyle(Hunt.muted)
             if squad.isHost, squad.state.players.count < 2 {
                 NetworkTip(since: openedAt, after: 20,
-                           text: "Nobody yet? Everyone needs the same Wi-Fi, with Local Network on for the game in Settings.")
+                           text: "No games yet. Everyone needs to be on the same Wi-Fi, with Local Network on for the game in Settings.")
                     .frame(maxWidth: 420)
             }
             RoomSupportBadge(squad: squad)
@@ -639,10 +639,21 @@ private struct LeaveButton: View {
     }
 }
 
+/// What leaving does, which depends on when (SquadRules, .leave).
+@MainActor
+private func leaveMessage(_ squad: SquadGame) -> String {
+    if squad.isHost { return "You're the host, so it ends for everyone." }
+    switch squad.state.phase {
+    case .hunting, .results: return "Your chameleons stay in the hunt."
+    case .hiding: return "The ones you've hidden go with you."
+    case .lobby, .syncing: return "You can join again from Games nearby."
+    }
+}
+
 @MainActor
 private func leaveNotice(_ squad: SquadGame) -> Notice {
     Notice(title: "Leave the game?",
-           message: squad.isHost ? "You're the host, so it ends for everyone." : "Your chameleons go with you.",
+           message: leaveMessage(squad),
            systemImage: "door.left.hand.open", tint: Hunt.cherry,
            primary: .init(title: "Leave") { [squad] in squad.browse() },
            secondary: .init(title: "Stay"))
@@ -731,81 +742,103 @@ private struct SyncRoster: View {
     }
 }
 
-/// Everyone points at the same bit of room until ARKit has merged their maps.
+/// Syncing (v8.2): the host's screen shows a pattern, and everyone else points their
+/// camera at it (SquadAlignment has why). A second or two each.
 private struct SquadSyncHUD: View {
     @ObservedObject var squad: SquadGame
     @ObservedObject var ar: ARSessionController
     @State private var since = Date()
 
     private var allSynced: Bool { SquadRules.everyoneSynced(squad.state) }
-
-    /// What helps ARKit match two views of a room, in turn, while it's taking a while.
-    private static let tips: [(text: String, symbol: String)] = [
-        ("Point at something with detail, like a shelf", "books.vertical.fill"),
-        ("Move slowly, a little side to side", "arrow.left.and.right"),
-        ("Stand close together, looking the same way", "person.2.fill"),
-    ]
-
     private var synced: Bool { squad.state.synced.contains(squad.me.id) }
-    /// Host: ARKit has seen enough of the room to make a map to send (v8.0).
-    private var roomLearnt: Bool { ar.hasLearntRoom }
-    /// Everyone only has to line up with the host (see SquadGame.checkSynced).
-    private var detail: String {
-        squad.isHost ? "Everyone points where you're pointing" : "Stand by \(squad.hostName). Point where they point."
-    }
+    private var syncedCount: Int { squad.state.players.filter { squad.state.synced.contains($0.id) }.count }
 
     var body: some View {
         ZStack {
-            VStack(alignment: .leading, spacing: 12) {
-                CameraHeader(leading: LeaveButton(squad: squad), title: "Sync up", detail: detail) {
-                    SyncRoster(squad: squad, done: squad.state.synced)
-                }
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let waited = context.date.timeIntervalSince(since)
-                    if let hint = ar.trackingHint {
-                        CamHint(text: hint)
-                    } else if squad.isHost, !roomLearnt {
-                        // The host's map is what everyone syncs from (v8.0): it has to
-                        // have seen the room before there's one to send.
-                        CamHint(text: "Look around slowly first", systemImage: "arrow.triangle.2.circlepath")
-                    } else if !squad.isHost, !synced, !ar.hasHostMap {
-                        CamHint(text: "Getting \(squad.hostName)'s room…", systemImage: "arrow.down.circle.fill")
-                    } else if synced, !allSynced {
-                        CamHint(text: squad.isHost ? "Keep pointing there" : "Synced · waiting for the others",
-                                systemImage: "checkmark.circle.fill", tint: Hunt.limeLip)
-                    } else if !synced, waited > 6 {
-                        let tip = Self.tips[Int(waited / 5) % Self.tips.count]
-                        CamHint(text: tip.text, systemImage: tip.symbol)
-                            .id(tip.text)
-                            .transition(.opacity)
-                    }
-                }
-                Spacer()
-                if !squad.isHost, !synced, ar.hasHostMap {
-                    // Taking a while: match the host's room afresh (it may have arrived while
-                    // pointing somewhere else entirely).
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        if context.date.timeIntervalSince(since) > 30 {
-                            Button {
-                                since = Date()
-                                ar.retryHostMap()
-                            } label: {
-                                Label("Try again", systemImage: "arrow.clockwise")
-                            }
-                            .buttonStyle(.huntSecondary)
-                            .transition(.opacity)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
+            if squad.isHost {
+                pattern
+                hostControls
+            } else {
+                guestControls
             }
-            .padding(Hunt.gutter)
             if allSynced {
                 Slam(text: "Synced", colour: Hunt.text, size: 88, burst: Hunt.lime).allowsHitTesting(false)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: allSynced)
-        .sensoryFeedback(.success, trigger: squad.state.synced.contains(squad.me.id))
+        .sensoryFeedback(.success, trigger: synced)
+    }
+
+    /// As big as fits with a line of text above and below, in the exact middle of the
+    /// screen: the line-up takes the pattern's middle to be the screen's.
+    private var pattern: some View {
+        GeometryReader { proxy in
+            let band: CGFloat = 70
+            let aspect = CGFloat(SyncPattern.aspect)
+            let width = max(120, min(proxy.size.width - 40, (proxy.size.height - 2 * band) * aspect))
+            if let image = SyncScreen.pattern {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .frame(width: width, height: width / aspect)
+                    .padding(8)
+                    .background(Hunt.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+                    .onAppear { ar.showingSyncPattern(points: width) }
+                    .onChange(of: width) { _, value in ar.showingSyncPattern(points: value) }
+                    .accessibilityLabel("Sync pattern")
+            }
+        }
+        .ignoresSafeArea()
+        .onDisappear { ar.showingSyncPattern(points: nil) }
+    }
+
+    private var hostControls: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .top) {
+                LeaveButton(squad: squad)
+                Spacer()
+                HUDPill(systemImage: "checkmark.circle.fill", text: "\(syncedCount) of \(squad.state.players.count) synced",
+                        tint: allSynced ? Hunt.limeLip : Hunt.ink)
+            }
+            .overlay(alignment: .top) {
+                Text("Show this to everyone")
+                    .font(.hunt(22, relativeTo: .title3)).foregroundStyle(Hunt.text)
+                    .shadow(color: Hunt.ink.opacity(0.5), radius: 3, y: 1)
+                    .padding(.top, 8)
+            }
+            Spacer()
+            if let hint = ar.trackingHint {
+                CamHint(text: hint)
+            } else {
+                CamHint(text: "Move it slowly from side to side", systemImage: "arrow.left.and.right")
+            }
+        }
+        .padding(.horizontal, Hunt.gutter)
+        .padding(.vertical, 8)
+    }
+
+    private var guestControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            CameraHeader(leading: LeaveButton(squad: squad), title: "Sync up",
+                         detail: "Point your camera at \(squad.hostName)'s screen") {
+                SyncRoster(squad: squad, done: squad.state.synced)
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let waited = context.date.timeIntervalSince(since)
+                if synced, !allSynced {
+                    CamHint(text: "Synced · waiting for the others", systemImage: "checkmark.circle.fill", tint: Hunt.limeLip)
+                } else if !synced, ar.seesHostScreen {
+                    CamHint(text: "Keep the screen in view", systemImage: "viewfinder")
+                } else if let hint = ar.trackingHint {
+                    CamHint(text: hint)
+                } else if !synced, waited > 8 {
+                    CamHint(text: "Move closer to \(squad.hostName)'s screen", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+            }
+            Spacer()
+        }
+        .padding(Hunt.gutter)
     }
 }
 
@@ -1050,9 +1083,14 @@ private struct SquadHuntHUD: View {
     /// The intro card (HUNT, who to find, 3-2-1) is up until the hunt's clock starts.
     @State private var introOver = false
     @State private var menuOpen = false
+    /// "All found" has been shown for this hunt.
+    @State private var doneShown = false
     @Environment(\.showNotice) private var showNotice
 
     private var seeking: Bool { SquadRules.canSeek(squad.me.id, in: squad.state) }
+    /// Hunting, and every one this player could find has been found, by them or anyone:
+    /// nothing left for them but to wait for the others to find theirs.
+    private var nothingLeft: Bool { seeking && squad.state.phase == .hunting && left == 0 && !squad.state.chameleons.isEmpty }
     private var gaveUp: Bool { squad.state.gaveUp.contains(squad.me.id) }
     private var penalty: Int { squad.state.settings.difficulty.missPenalty }
     /// Seconds until this player can tap again after a miss (read inside the clock's
@@ -1069,10 +1107,8 @@ private struct SquadHuntHUD: View {
 
     var body: some View {
         ZStack {
-            // The hint's arrow, towards the nearest one still to find when it's off screen.
-            if let direction = ar.offscreenDirection {
-                OffscreenArrow(direction: direction).allowsHitTesting(false)
-            }
+            // The hint: an arrow to the area the nearest one is in, then a circle round it.
+            HintArea(ar: ar)
             VStack(alignment: .leading, spacing: 12) {
                 // On a phone the scores drop under the clock.
                 RowOrColumnLayout(rowAlignment: .top, columnAlignment: .trailing, spacing: 12, columnSpacing: 10, spread: true) {
@@ -1099,20 +1135,23 @@ private struct SquadHuntHUD: View {
                                     systemImage: "hourglass")
                         } else if gaveUp {
                             CamHint(text: "You gave up · the rest are showing", systemImage: "flag.fill")
+                        } else if nothingLeft {
+                            CamHint(text: "None left for you · the others are still looking",
+                                    systemImage: "checkmark.circle.fill", tint: Hunt.limeLip)
                         } else if !seeking {
                             CamHint(text: "Watch them hunt", systemImage: "eye.fill")
                         } else if let wait = lockedFor {
                             // A miss on Medium or Hard: no taps for a few seconds.
                             CamHint(text: "Missed · wait \(wait) s", systemImage: "hand.raised.fill", tint: Hunt.cherry)
                         } else if squad.hintUsed {
-                            CamHint(text: ar.hintTargetInView ? "It's in view" : "Follow the arrow",
-                                    systemImage: ar.hintTargetInView ? "eye.fill" : "location.north.fill", tint: Hunt.sunLip)
+                            CamHint(text: ar.hintTargetInView ? "It's in the circle" : "Follow the arrow",
+                                    systemImage: ar.hintTargetInView ? "circle.dashed" : "location.north.fill", tint: Hunt.sunLip)
                         } else if penalty > 0 {
                             CamHint(text: "Tap what you spot · a miss costs \(penalty) s", systemImage: "hand.tap.fill")
                         } else {
                             CamHint(text: "Tap what you spot · closer is easier", systemImage: "hand.tap.fill")
                         }
-                        if seeking, seconds > 0 {
+                        if seeking, seconds > 0, !nothingLeft {
                             // This hunt's coins on the left, the hint on the right.
                             HStack(alignment: .bottom) {
                                 CoinPill(amount: squad.coinsThisRound, halved: squad.hintUsed)
@@ -1128,7 +1167,8 @@ private struct SquadHuntHUD: View {
             }
             .padding(Hunt.gutter)
             if showFound {
-                Slam(text: "Found", colour: Hunt.text, size: 88, trigger: slams, burst: Hunt.player(squad.me.colour))
+                Slam(text: nothingLeft ? "All found" : "Found", colour: Hunt.text, size: 88, trigger: slams,
+                     burst: nothingLeft ? Hunt.lime : Hunt.player(squad.me.colour))
                     .allowsHitTesting(false)
                     .transition(.opacity)
             }
@@ -1177,6 +1217,22 @@ private struct SquadHuntHUD: View {
             }
         }
         .sensoryFeedback(.warning, trigger: squad.missLockedUntil) { _, now in now != nil }
+        .sensoryFeedback(.success, trigger: doneShown) { _, now in now }
+        .onChange(of: nothingLeft) { _, done in
+            // Everything this player could find is found: say so, once, the moment it happens
+            // (their own last find, or someone else's).
+            guard done, introOver, !doneShown else { return }
+            doneShown = true
+            slams += 1
+            let shown = slams
+            showFound = true
+            Sound.shared.play(.win)
+            AccessibilityNotification.Announcement("All found. None left for you.").post()
+            Task {
+                try? await Task.sleep(for: .seconds(1.6))
+                if slams == shown { withAnimation(.easeOut(duration: 0.2)) { showFound = false } }
+            }
+        }
         .onChange(of: squad.lastEvent) { _, event in show(event) }
         .onAppear {
             show(squad.lastEvent, announce: false)
@@ -1190,7 +1246,7 @@ private struct SquadHuntHUD: View {
     /// It asks before it costs anything.
     private var hintNotice: Notice {
         Notice(title: "Use the hint?",
-               message: "An arrow points to the nearest one. For the rest of this hunt, each one you find earns half the coins.",
+               message: "Shows the area the nearest one is in. For the rest of this hunt, each one you find earns half the coins.",
                systemImage: "lightbulb.fill", tint: Hunt.sun,
                primary: .init(title: "Keep looking"),
                secondary: .init(title: "Use hint", systemImage: "lightbulb.fill") { [squad] in squad.useHint() })
@@ -1202,7 +1258,11 @@ private struct SquadHuntHUD: View {
             // guidelines rule out.
             IconButton(systemImage: "ellipsis", label: "More") { menuOpen = true }
             Countdown(until: squad.deadline) { ClockPill(seconds: $0) }
-            HUDPill(systemImage: "lizard.fill", text: "\(left) left", tint: Hunt.limeLip)
+            if nothingLeft {
+                HUDPill(systemImage: "checkmark.circle.fill", text: "All found", tint: Hunt.limeLip)
+            } else {
+                HUDPill(systemImage: "lizard.fill", text: "\(left) left", tint: Hunt.limeLip)
+            }
         }
     }
 

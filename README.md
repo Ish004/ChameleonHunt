@@ -139,6 +139,102 @@ while you walk around (see *Living camouflage*). Hand over; the seeker picks **E
 chameleon after the first. A found one pops back out as itself with a pink outline; when time runs out the rest come
 out too, outlined in white (v7.7).
 
+## v8.2: syncing in seconds, chameleons where they were hidden, a fairer hint
+
+### Squad syncs by pointing at the host's screen
+
+v8.0 made the host send its map of the room so each friend's phone could find its place
+in it. Playtests said it was still slow: even with everyone pointing at the same place,
+it took nudging the phone around until it happened, apparently at random. The cause is
+the same in both versions. A phone only synced once ARKit recognised the room from
+another device's camera: different cameras, different heights, different angles, and a
+map that only covered what the host had looked at so far.
+
+Now nothing has to be recognised (`Core/SquadAlignment.swift`, `Core/SyncPattern.swift`,
+`AR/SyncScreen.swift`, "Lining up with the host's screen" in `AR/ARSessionController.swift`):
+- The host's screen shows a pattern (drawn in code, the same on every device, so it's
+  never sent) with "Show this to everyone" and "Move it slowly from side to side".
+- Everyone else's screen says "Point your camera at Ana's screen". ARKit finds the pattern
+  in the friend's room. The host's phone knows where its own screen is in its room, and
+  sends that twenty times a second. Each moment the friend's camera sees the screen gives
+  the same point in both rooms.
+- Both rooms already agree which way is up, so all that's left is a turn and a shift. The
+  turn comes from which way the screen faces, then, more exactly, from the line the
+  screen's middle traces as the host moves it. In the tests a half-metre sweep puts a
+  chameleon four metres away within a centimetre.
+- A friend counts as synced once half a second or so of sightings agree to within 4 cm.
+  It keeps improving while the others sync.
+- The old merge still runs underneath, so a phone that can't see the host's screen still
+  syncs the old way, given time. v8.0's map sending is gone: it restarted the friend's
+  AR each time a map arrived, which would undo the line-up.
+
+Not measured on a device: how far away the pattern is found from (a phone's is about 7 cm
+wide; an iPad's about 20), and where each model's back camera sits behind its screen,
+which is worked out from the screen's size and is good to a centimetre or so.
+
+### Chameleons on the wall stay on the wall
+
+A chameleon hidden on a wall was floating in the air on a friend's screen. Every
+chameleon reaches the other phones as a position from the host's reference point, so any
+error in syncing grows with distance: a few degrees out is 15 to 20 cm at three metres.
+Along a wall that hardly shows; straight out from it, it does.
+
+Two fixes. The new sync is much more exact (above). And each phone now sets the others'
+chameleons down on its own view of the surface they were hidden on
+(`Core/SurfaceSnap.swift`): it looks along the chameleon's "up" for a surface of its own
+facing the same way, up to 35 cm either side, and puts it there, flush. Before, that was
+LiDAR devices only, 12 cm at most, and no turning. Phones without LiDAR now use the flat
+surfaces ARKit has found. During the hunt a chameleon on screen is never moved (it would
+give itself away); it's set down once it's out of view.
+
+### The hint shows an area, not the chameleon
+
+A playtester found that the hint gave the exact spot away: turn slowly towards the arrow,
+and the edge of the screen where it vanishes is where the chameleon is. Now the arrow
+leads to an area about a metre and a half across, ringed in sun once it's in view, and the
+chameleon is somewhere inside it, 20 to 50 cm from the middle in a random direction along
+its surface (`Core/HintZone.swift`). Following the arrow to its edge finds the middle of
+the area, which is never where the chameleon is. The draw is made once per chameleon per
+hunt, so moving about doesn't average it out. In Swarm and Squad; Paint & Hide's hint
+(the pose and the size) is unchanged.
+
+### "All found" when there's nothing left for you
+
+In a squad, someone who had found every chameleon they could (the rest were their own)
+had no idea: the screen still said "Tap what you spot". Now "All found" lands on a lime
+starburst, with a chime and a tap, the clock row says "None left for you · the others
+are still looking", the count says All found, and the hint key and coins step aside.
+
+### Words
+
+Every line of on-screen text was read again. Changed: an em dash and a capitalised
+"Put It Here" in Paint & Hide's spot finder; "Waking the chameleon up…" and "Remembering
+the colours…" (now "Getting the chameleon ready…", "Saving the colours…"); "Let's play"
+to "Play"; "That's ten" to "Ten is the most"; "Lite" dropped from "Flat surfaces only";
+"Nobody yet?" and "Still nothing?" written as statements; the skin shop's note, which
+didn't make sense; the Settings line about the hint, which was out of date since v7.4;
+and the leave card, which told a guest mid-hunt that their chameleons would go with them
+(since v7.8 they stay).
+
+Tested in Tools/coretest: the line-up (a sweep, a screen held still, too few sightings,
+sightings the camera got wrong), the host's screen over the network, the pattern being
+the same every time and busy enough for ARKit, a chameleon set back on a wall and turned
+flush, the underside of a shelf and a far floor not taken for its surface, and the hint's
+area always holding the chameleon, never at its middle. None of it has been played on
+devices yet.
+
+To test, with two or three devices:
+1. Host a game, tap Start. On the host, the pattern appears.
+2. Each friend points their camera at the host's screen from about half a metre, while
+   the host moves it slowly from side to side. Each should get a tick within a few
+   seconds.
+3. Hide a chameleon on a wall and one on a table, on a friend's phone. Check both are
+   on the wall and the table on every device.
+4. In a hunt, use the hint: the arrow should lead to a ring, with the chameleon somewhere
+   inside it, not at its middle.
+5. In a free-for-all, find all of the others' chameleons before they find yours: "All
+   found" should show.
+
 ## v8.1: a hand over most of the camera
 
 v8.0 hid the chameleons when the camera was covered, judging the picture as a whole: dark
@@ -910,10 +1006,11 @@ find each other on the local network (or Bluetooth) with MultipeerConnectivity, 
    time and the hunt time — and "Waiting for Ana" with the host's chameleon, the way Among Us and Jackbox do it:
    only the host gets controls, so a guest is never shown chips and tiles that look tappable but aren't (v6.5).
    Guests feel a tick when the host changes something.
-3. **Sync up.** Everyone stands by the host and points where the host points. The host's device drops a reference
-   point in the room and sends its map of the room, with the point in it, to each guest, which finds its place in
-   it (v8.0; before that, ARKit's collaborative session had to merge each device's map with the host's, which still
-   runs until the map arrives). A device that has the host's reference point is synced (a tick by its name). Once everyone is, hiding starts by itself. From then
+3. **Sync up.** The host's screen shows a pattern; everyone else points their camera at it while the host moves it
+   slowly from side to side (v8.2). Each guest works out from that where the host's reference point is in its room.
+   (Before v8.2 ARKit had to recognise the room from another device: by merging maps, and from v8.0 also from a map
+   the host sent. The merge still runs underneath.) A device that has the host's reference point is synced (a tick
+   by its name). Once everyone is, hiding starts by itself. From then
    on a chameleon hidden on one device appears in the same real spot on all of them. (Until v6.8 every device had to
    merge with every other one: see v6.8.)
 4. **Hide**, against a gold clock, with the same aim-and-drop as Swarm. Nobody sees anyone else's chameleons yet.
@@ -991,7 +1088,8 @@ The hint is the seeker's choice, at any moment of the hunt, for half that hunt's
 that it unlocked near the end, and before v6.8 it appeared by itself). A sun **Hint** key sits bottom right; it
 asks before it costs anything, and the card it opens says what it costs. It can be switched off altogether: in Settings for
 pass-and-play, by the host in a squad's lobby (guests see "Hint costs half your coins" or "No hints"). In Paint & Hide it names the pose and the size. In Swarm and Squad an arrow at the
-edge of the screen points to the nearest one still hidden (never your own); "It's in view" once it's on screen.
+edge of the screen leads to the area the nearest one still hidden is in (never your own), and a ring shows the area
+once it's in view: "It's in the circle" (v8.2; until then it pointed at the chameleon itself).
 There's also a **3-2-1 countdown** before the clock starts, so the seeker is looking at the room — not at the hider —
 when it does.
 

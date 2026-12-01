@@ -46,7 +46,7 @@ final class StudioController: ObservableObject {
         var hint: String {
             switch self {
             case .brush: return "Paint on the chameleon"
-            case .camo: return "Paints on what's behind it, from here"
+            case .camo: return "Copies the room behind it, as seen from here"
             case .eyedropper: return "Tap the room to pick a colour"
             }
         }

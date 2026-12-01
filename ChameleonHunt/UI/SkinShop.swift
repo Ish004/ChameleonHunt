@@ -173,7 +173,7 @@ struct SkinShopView: View {
                         }
                     }
                 }
-                Label("Find chameleons to earn coins. Skins show before yours blends in; they all hide the same.",
+                Label("Find chameleons to earn coins. A skin shows as your chameleon lands and once it's found. All skins hide the same.",
                       systemImage: "info.circle.fill")
                     .font(.chat(.subheadline, weight: .bold))
                     .foregroundStyle(Hunt.muted)

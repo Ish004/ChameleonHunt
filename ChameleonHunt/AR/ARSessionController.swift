@@ -91,8 +91,20 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
     @Published private(set) var locatingSince: Date?
     /// Screen-space direction (radians, 0 = right, clockwise) toward the character when it's off screen.
     @Published private(set) var offscreenDirection: Double?
-    /// After a hint: the one it points to is on screen (so there's no arrow to follow).
+    /// After a hint: the area it points to is on screen (so there's no arrow to follow).
     @Published private(set) var hintTargetInView = false
+    /// After a hint, in Swarm and Squad: the area the nearest one is in, as a circle on the
+    /// screen (points), while it's in view (HintZone has why an area).
+    @Published private(set) var hintCircle: HintCircle?
+    struct HintCircle: Equatable {
+        var center: CGPoint
+        var radius: CGFloat
+    }
+    /// The one the hint is about: the nearest when it was asked for, then the next nearest
+    /// once that's found.
+    private var hintTargetID: UUID?
+    /// Each one's random place in its area, drawn once a hunt (HintZone).
+    private var hintDraws: [UUID: (angle: Float, fraction: Float)] = [:]
     /// A photo from the scan, shown while relocalizing so the hider knows where to point.
     @Published private(set) var spotPhoto: UIImage?
     /// Why the character isn't showing yet, or how far it has drifted.
@@ -126,9 +138,16 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
     var onSeekerMiss: (() -> Void)?
     /// "Lots of them" game: the seeker tapped one they hadn't found yet.
     var onSeekerFoundOne: ((ChameleonActor) -> Void)?
-    /// Points the edge arrow at the nearest chameleon still hidden (the clue in the
-    /// "lots of them" game).
-    var pointsToNearestHidden = false
+    /// Points the edge arrow at the area the nearest chameleon still hidden is in, and
+    /// rings that area once it's in view (the hint in Swarm and Squad).
+    var pointsToNearestHidden = false {
+        didSet {
+            guard !pointsToNearestHidden else { return }
+            hintTargetID = nil
+            hintDraws = [:]
+            if hintCircle != nil { hintCircle = nil }
+        }
+    }
     /// The camera was refused to the game ("Don't Allow"), so the session can't run.
     var onCameraRefused: (() -> Void)?
 
@@ -511,24 +530,36 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
     @Published private(set) var squadOrigin: simd_float4x4?
     private var squadOriginID: UUID?
     private static let originPrefix = "squad-origin:"
-    /// Guest: the host's map of the room is loaded and ARKit is matching the camera
-    /// against it (v8.0). The reference point in that map only counts once it has: until
-    /// then the map's coordinates mean nothing in this room.
-    @Published private(set) var joiningHostMap = false
-    /// Guest: the host's map has arrived (at least once) this sync.
-    @Published private(set) var hasHostMap = false
-    /// ARKit has seen enough of the room to make a map of it (to share, when hosting).
-    var hasLearntRoom: Bool { mappingStatus == .extending || mappingStatus == .mapped }
-    private var hostMapData: Data?
-    private var hostMapLoadedAt: Date?
-    private var hostMapSawRelocalizing = false
+    /// Host, while syncing: where its screen is, to send to the guests (v8.2).
+    var onHostScreen: ((SquadScreenSample) -> Void)?
+    /// Host: the sync pattern is on screen, this many points wide; nil when it isn't.
+    private var syncPatternPoints: CGFloat?
+    private var lastScreenSampleTime: TimeInterval = 0
+    /// Guest: the host's screen samples lately, by this device's clock (frame time).
+    private var hostScreens: [(time: TimeInterval, sample: SquadScreenSample)] = []
+    /// Guest: moments the camera saw the host's screen, waiting for the host's sample from
+    /// the same moment to arrive.
+    private var pendingSightings: [(time: TimeInterval, middle: Vec3, facing: Vec3)] = []
+    private var sightings: [SquadAlignment.Sighting] = []
+    private var lastAlignTime: TimeInterval = 0
+    /// Guest: the width the camera is looking for the pattern at, once it knows it.
+    private var lookingForPattern: Float?
+    /// Guest: the camera can see the host's screen right now.
+    @Published private(set) var seesHostScreen = false
+    /// Guest: how the last line-up went (diagnostics).
+    private var alignment: SquadAlignment.Result?
+    /// Guest: the reference point it worked out from the host's screen, kept as an anchor
+    /// of its own so ARKit keeps it in place as its map of the room improves.
+    private var localOrigin: ARAnchor?
+    private static let patternName = "squad-sync-pattern"
+    private static let localOriginPrefix = "squad-origin-here:"
     /// Others' chameleons placed from their spot because the owner's own anchor hasn't
     /// reached this device (its map hasn't merged with theirs); moved onto the anchor,
     /// which is a little more precise close up, when it arrives.
     private var placedFromSpot: Set<UUID> = []
-    /// How far each of the others' chameleons was moved, along its "up", to sit on this
-    /// device's LiDAR mesh (see settle).
-    private var settleOffsets: [UUID: Float] = [:]
+    /// How each of the others' chameleons was moved to sit on this device's own idea of
+    /// the surface it was hidden on, in its own frame (SurfaceSnap; see settleOthers).
+    private var settleCorrections: [UUID: simd_float4x4] = [:]
     private var lastSettleTime: TimeInterval = 0
     private var squadNames: [UUID: String] = [:]
     private var squadColours: [UUID: UIColor] = [:]
@@ -587,9 +618,9 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         squadDetails = [:]
         squadOrigin = nil
         squadOriginID = nil
-        forgetHostMap()
+        forgetSyncSightings()
         placedFromSpot = []
-        settleOffsets = [:]
+        settleCorrections = [:]
         squadGaveUp = false
         squadTapLock = nil
         huntDifficulty = .easy
@@ -608,11 +639,12 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         squadIsHost = false
         squadOrigin = nil
         squadOriginID = nil
-        forgetHostMap()
+        forgetSyncSightings()
         placedFromSpot = []
-        settleOffsets = [:]
+        settleCorrections = [:]
         tags.clear()
         onCollaborationData = nil
+        onHostScreen = nil
         reset()
         clearRoomMap()
         if Self.isARAvailable, sessionStarted { startNewRound() }
@@ -620,7 +652,6 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
 
     /// ARKit map data from another device.
     func receiveCollaboration(_ data: Data) {
-        // A guest that joined from the host's map runs without collaboration (joinHostMap).
         guard squadMode, configuration?.isCollaborationEnabled == true,
               let collaboration = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARSession.CollaborationData.self,
                                                                          from: data) else { return }
@@ -675,6 +706,13 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         squadColours = colours
         squadNames = names
         squadPhase = phase
+        if phase != .syncing, lookingForPattern != nil {
+            // Synced, or the game moved on: no more looking for the host's screen.
+            lookForPattern(width: nil)
+            hostScreens = []
+            pendingSightings = []
+            sightings = []
+        }
         squadGaveUp = gaveUp
         squadShowMine = showMine
         squadSeeking = seeking
@@ -682,7 +720,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         for record in scatter.records where !wanted.contains(record.id) && record.hiddenBy.id != me {
             scatter.remove(record.id)
             placedFromSpot.remove(record.id)
-            settleOffsets[record.id] = nil
+            settleCorrections[record.id] = nil
         }
         for chameleon in chameleons where chameleon.owner != me {
             if scatter.actor(chameleon.id) == nil, let placement = placement(for: chameleon),
@@ -730,99 +768,154 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         }
     }
 
-    // MARK: - Joining the host's room (v8.0)
+    // MARK: - Lining up with the host's screen (v8.2)
     //
-    // Syncing used to rest entirely on ARKit's collaborative session: every device streams
-    // pieces of its map to the host's and back until the two merge, and a guest counted as
-    // synced when the host's reference point arrived that way. It often never did. The
-    // point is dropped the moment the host starts, usually before anyone else's session
-    // exists, and a merge needs both devices to have seen enough of the same view while the
-    // pieces trickle in. Now the host also sends its whole map, reference point inside, as
-    // one file (Apple's own multiplayer sample does it this way), and the guest starts
-    // from it: ARKit then only has to recognise the room, the same matching Paint & Hide
-    // uses to find its hiding spot again. The collaborative merge still runs until the map
-    // arrives, so whichever succeeds first counts.
+    // Until v8.2 a guest synced when ARKit recognised the room from another device: by
+    // the collaborative merge, and from v8.0 also by finding its place in a map the host
+    // sent. In playtests it took minutes of pointing and nudging, or never came, and when
+    // it did it was often a few degrees out. Now the host shows a pattern and each guest
+    // points its camera at the host's screen (SquadAlignment has how and why): a second or
+    // two. The collaborative merge still runs underneath, so a guest that can't see the
+    // host's screen still syncs the old way, given time.
 
-    /// Host: its map of the room, with the shared reference point in it, packed to send
-    /// to anyone still syncing. Nil until ARKit has seen enough of the room to make one.
-    func hostRoomMapData() async -> Data? {
-        guard squadMode, squadIsHost, let originID = squadOriginID,
-              let status = arView.session.currentFrame?.worldMappingStatus,
-              status == .extending || status == .mapped else { return nil }
-        let result: UncheckedSendable<ARWorldMap?> = await withCheckedContinuation { continuation in
-            // @Sendable: ARKit answers on its own queue.
-            arView.session.getCurrentWorldMap { @Sendable map, _ in
-                continuation.resume(returning: UncheckedSendable(value: map))
+    /// Host: the sync pattern is on screen this many points wide, or isn't (nil).
+    func showingSyncPattern(points: CGFloat?) {
+        syncPatternPoints = points
+    }
+
+    /// Host, each frame while syncing: where its screen is, about twenty times a second.
+    private func shareHostScreen(_ frame: ARFrame) {
+        guard squadMode, squadIsHost, squadPhase == .syncing, let points = syncPatternPoints,
+              let origin = squadOrigin, let screen = arView.window?.windowScene?.screen,
+              case .normal = frame.camera.trackingState, frame.timestamp - lastScreenSampleTime >= 0.05 else { return }
+        lastScreenSampleTime = frame.timestamp
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let screenToWorld = frame.camera.viewMatrix(for: .portrait).inverse
+        let middle = screenToWorld.transformPoint(SyncScreen.cameraToMiddle(screen, pad: pad))
+        let facing = simd_normalize(screenToWorld.zAxis)
+        let width = Float(points) * SyncScreen.metresPerPoint(screen, pad: pad)
+        let time = Date().addingTimeInterval(frame.timestamp - ProcessInfo.processInfo.systemUptime)
+        onHostScreen?(SquadScreenSample(time: time, middle: [middle.x, middle.y, middle.z],
+                                        facing: [facing.x, facing.y, facing.z], width: width,
+                                        origin: Self.flatten(origin)))
+    }
+
+    /// Guest: one of the host's screen samples, its time already on this device's clock.
+    func receiveHostScreen(_ sample: SquadScreenSample, localTime: Date) {
+        guard squadMode, !squadIsHost, squadPhase == .syncing else { return }
+        let time = ProcessInfo.processInfo.systemUptime - Date().timeIntervalSince(localTime)
+        if let last = hostScreens.last, last.time >= time { return }
+        hostScreens.append((time, sample))
+        if hostScreens.count > 60 { hostScreens.removeFirst(hostScreens.count - 60) }
+        lookForPattern(width: sample.width)
+    }
+
+    /// Guest: has ARKit look for the host's pattern at this size (metres), or stop (nil).
+    /// No reset: tracking, and everything found so far, carries on.
+    private func lookForPattern(width: Float?) {
+        if let width, let current = lookingForPattern, abs(current - width) < 0.003 { return }
+        if width == nil, lookingForPattern == nil { return }
+        guard let base = configuration, let next = base.copy() as? ARWorldTrackingConfiguration else { return }
+        if let width, let image = SyncScreen.pattern {
+            let reference = ARReferenceImage(image, orientation: .up, physicalWidth: CGFloat(width))
+            reference.name = Self.patternName
+            next.detectionImages = [reference]
+            next.maximumNumberOfTrackedImages = 1
+            next.automaticImageScaleEstimationEnabled = true
+        } else {
+            next.detectionImages = []
+            next.maximumNumberOfTrackedImages = 0
+        }
+        lookingForPattern = width
+        configuration = next
+        arView.session.run(next)
+    }
+
+    /// Guest, each frame while syncing: notes each moment the camera sees the host's
+    /// screen, pairs it with the host's own sample from the same moment once that has
+    /// arrived, and lines up as soon as enough agree.
+    private func followHostScreen(_ frame: ARFrame) {
+        guard squadMode, !squadIsHost, squadPhase == .syncing, lookingForPattern != nil else {
+            if seesHostScreen { seesHostScreen = false }
+            return
+        }
+        let seen = frame.anchors.lazy.compactMap { $0 as? ARImageAnchor }
+            .first { $0.referenceImage.name == Self.patternName && $0.isTracked }
+        if (seen != nil) != seesHostScreen { seesHostScreen = seen != nil }
+        if let seen, case .normal = frame.camera.trackingState {
+            let middle = seen.transform.translation
+            // The pattern's facing, out of the host's screen: towards this camera, whichever
+            // way round ARKit has the image's axis.
+            var facing = simd_normalize(seen.transform.yAxis)
+            if simd_dot(facing, frame.camera.transform.translation - middle) < 0 { facing = -facing }
+            pendingSightings.append((frame.timestamp, middle, facing))
+        }
+        // Pair up the ones the host's samples now cover; drop any too old to ever be.
+        pendingSightings.removeAll { frame.timestamp - $0.time > 1.5 }
+        var waiting: [(time: TimeInterval, middle: Vec3, facing: Vec3)] = []
+        for pending in pendingSightings {
+            if let host = hostScreen(at: pending.time) {
+                sightings.append(.init(host: host.middle, hostFacing: host.facing, guest: pending.middle,
+                                       guestFacing: pending.facing))
+            } else if (hostScreens.last?.time ?? 0) < pending.time {
+                waiting.append(pending)
             }
         }
-        guard let map = result.value, map.anchors.contains(where: { $0.identifier == originID }) else { return nil }
-        // Only the reference point: the rest (on a LiDAR device, every piece of its 3D scan)
-        // would make the file many times bigger, and the guest builds its own anyway.
-        map.anchors = map.anchors.filter { $0.identifier == originID }
-        return try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true)
+        pendingSightings = waiting
+        if sightings.count > 150 { sightings.removeFirst(sightings.count - 150) }
+
+        guard frame.timestamp - lastAlignTime > 0.25, let origin = hostScreens.last.flatMap({ Self.matrix($0.sample.origin) }),
+              let result = SquadAlignment.solve(sightings) else { return }
+        lastAlignTime = frame.timestamp
+        // Good enough to play: the sightings agree to a few centimetres (ARKit's fix on a
+        // pattern a few centimetres wide wobbles by about one), and either the screen has
+        // moved enough to show the turn, or there are plenty of them.
+        guard result.misfit < 0.04, result.spread >= 0.1 || result.count >= 30 else { return }
+        adoptAlignment(result, hostOrigin: origin)
     }
 
-    /// Guest: the host's map arrived. Start again from it, unless this device has synced
-    /// already, or is matching an earlier one that hasn't had long enough.
-    func joinHostMap(_ data: Data) {
-        guard squadMode, !squadIsHost, squadOrigin == nil else { return }
-        hostMapData = data
-        if joiningHostMap, let since = hostMapLoadedAt, Date().timeIntervalSince(since) < 15 { return }
-        loadHostMap()
+    /// The host's screen at a moment, from the samples either side of it.
+    private func hostScreen(at time: TimeInterval) -> (middle: Vec3, facing: Vec3)? {
+        guard let after = hostScreens.firstIndex(where: { $0.time >= time }), after > 0 else { return nil }
+        let a = hostScreens[after - 1], b = hostScreens[after]
+        guard b.time - a.time < 0.25, let pa = a.sample.middlePoint, let pb = b.sample.middlePoint,
+              let fa = a.sample.facingDirection, let fb = b.sample.facingDirection else { return nil }
+        let f = Float((time - a.time) / max(b.time - a.time, 1e-6))
+        return (pa + (pb - pa) * f, simd_normalize(fa + (fb - fa) * f))
     }
 
-    /// Guest: start matching the host's map afresh (the sync screen's Try again).
-    func retryHostMap() {
-        guard squadMode, !squadIsHost, squadOrigin == nil, hostMapData != nil else { return }
-        loadHostMap()
-    }
-
-    private func loadHostMap() {
-        guard let data = hostMapData,
-              let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data),
-              let base = configuration, let next = base.copy() as? ARWorldTrackingConfiguration else { return }
-        // A plain session from the host's map, as Paint & Hide runs one: chameleons travel
-        // as spots from the reference point, so the collaborative merge isn't needed now.
-        next.isCollaborationEnabled = false
-        if let kept = next.copy() as? ARWorldTrackingConfiguration { configuration = kept }
-        next.initialWorldMap = map
-        hostMapSawRelocalizing = false
-        hostMapLoadedAt = Date()
-        joiningHostMap = true
-        if !hasHostMap { hasHostMap = true }
-        arView.session.run(next, options: [.resetTracking, .removeExistingAnchors])
-        sessionID = arView.session.identifier
-        previousCameraTransform = nil
-        cameraMotion = 0
-    }
-
-    /// Each frame while joining: once ARKit has been through relocalizing and come out
-    /// tracking normally, the camera has matched the host's room, and the reference point
-    /// from the map is in its real place here. (Before that, "normal" only means a new,
-    /// unrelated set of coordinates: Paint & Hide learnt that the hard way.)
-    private func followHostMapJoin(_ frame: ARFrame) {
-        guard joiningHostMap else { return }
-        switch frame.camera.trackingState {
-        case .limited(.relocalizing):
-            hostMapSawRelocalizing = true
-        case .normal where hostMapSawRelocalizing:
-            guard let origin = frame.anchors.first(where: { $0.name?.hasPrefix(Self.originPrefix) == true }) else { return }
-            joiningHostMap = false
-            squadOriginID = origin.identifier
-            squadOrigin = origin.transform
-            replaceFromSpots()
-            placeRoomMap()
-        default:
-            break
+    /// Guest: the host's reference point, put where the line-up says it is in this room.
+    /// Kept improving while the others sync (more of the screen's path, a surer turn);
+    /// once hiding starts it stays put.
+    private func adoptAlignment(_ result: SquadAlignment.Result, hostOrigin: simd_float4x4) {
+        // The collaborative merge got there first: keep its point.
+        guard squadOriginID == nil || squadOriginID == localOrigin?.identifier else { return }
+        let here = result.hostToGuest * hostOrigin
+        if let current = squadOrigin, localOrigin != nil {
+            let moved = simd_distance(current.translation, here.translation)
+            let turned = abs(SquadAlignment.yaw(from: current.zAxis, to: here.zAxis))
+            if moved < 0.01, turned < 0.005 { return }
         }
+        alignment = result
+        if let old = localOrigin { arView.session.remove(anchor: old) }
+        let anchor = ARAnchor(name: Self.localOriginPrefix + UUID().uuidString, transform: here)
+        arView.session.add(anchor: anchor)
+        localOrigin = anchor
+        squadOriginID = anchor.identifier
+        squadOrigin = here
+        replaceFromSpots()
+        placeRoomMap()
     }
 
-    private func forgetHostMap() {
-        joiningHostMap = false
-        hasHostMap = false
-        hostMapData = nil
-        hostMapLoadedAt = nil
-        hostMapSawRelocalizing = false
+    private func forgetSyncSightings() {
+        syncPatternPoints = nil
+        hostScreens = []
+        pendingSightings = []
+        sightings = []
+        alignment = nil
+        localOrigin = nil
+        if seesHostScreen { seesHostScreen = false }
+        lookingForPattern = nil
     }
 
     /// Where someone else's chameleon is in this device's world: its owner's anchor if
@@ -847,39 +940,43 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         }
     }
 
-    /// Someone else's chameleon, lifted or lowered onto this device's LiDAR mesh if it
-    /// was placed a little off it. A phone without LiDAR places on a surface ARKit
-    /// estimated, often a centimetre or three from the real one; on an iPad that left it
-    /// sunk into the table, where the table hid it — in testing, one simply vanished.
+    /// Someone else's chameleon, on this device's own idea of the surface it was hidden on
+    /// once settleOthers has found it.
     private func settled(_ transform: simd_float4x4, id: UUID) -> simd_float4x4 {
-        guard let offset = settleOffsets[id] else { return transform }
-        var moved = transform
-        moved.columns.3 = SIMD4<Float>(transform.translation + simd_normalize(transform.yAxis) * offset, 1)
-        return moved
+        guard let correction = settleCorrections[id] else { return transform }
+        return transform * correction
     }
 
-    /// Looks for the surface under each of the others' chameleons not yet settled, about
-    /// once a second (the mesh fills in as the room is looked at). Only surfaces facing
-    /// up, near where it was put — never the underside of a sofa it's hidden beneath.
+    /// Looks for the surface under each of the others' chameleons not yet settled, twice a
+    /// second (what this device knows of the room fills in as it's looked at), and sets
+    /// each down flush on it (SurfaceSnap has why). On a LiDAR device, its scan of the room
+    /// and the flat surfaces ARKit has found; without LiDAR, those flat surfaces. A
+    /// phone without LiDAR also places on surfaces ARKit estimated, often a centimetre or
+    /// three from the real one: on an iPad that once left one sunk into a table, where the
+    /// table hid it.
     private func settleOthers(_ time: TimeInterval) {
-        guard Self.isLiDARAvailable, squadMode, time - lastSettleTime > 1 else { return }
+        guard squadMode, time - lastSettleTime > 0.5 else { return }
         lastSettleTime = time
-        for actor in scatter.actors where actor.owner != squadMe && settleOffsets[actor.id] == nil && !actor.isFound {
+        for actor in scatter.actors where actor.owner != squadMe && settleCorrections[actor.id] == nil && !actor.isFound {
+            // Mid-hunt, never in view: a chameleon jumping into place would give it away.
+            if squadPhase == .hunting, actor.isOnScreen(in: arView) { continue }
             let placed = actor.placement
             let origin = placed.translation
             let up = simd_normalize(placed.yAxis)
-            let hits = arView.scene.raycast(origin: origin + up * 0.12, direction: -up, length: 0.24,
-                                            query: .all, mask: .sceneUnderstanding, relativeTo: nil)
-            let facingUp = hits.filter { simd_dot(simd_normalize($0.normal), up) > 0.7 }
-            guard let nearest = facingUp.min(by: { abs(simd_dot($0.position - origin, up)) < abs(simd_dot($1.position - origin, up)) })
-            else { continue }
-            let offset = simd_dot(nearest.position - origin, up)
-            settleOffsets[actor.id] = abs(offset) > 0.008 ? offset : 0
-            if abs(offset) > 0.008 {
-                var moved = placed
-                moved.columns.3 = SIMD4<Float>(origin + up * offset, 1)
-                scatter.move(actor.id, to: moved)
+            let start = origin + up * SurfaceSnap.reach
+            var hits: [SurfaceSnap.Hit] = []
+            if Self.isLiDARAvailable {
+                hits += arView.scene.raycast(origin: start, direction: -up, length: 2 * SurfaceSnap.reach,
+                                             query: .all, mask: .sceneUnderstanding, relativeTo: nil)
+                    .map { SurfaceSnap.Hit(position: $0.position, normal: $0.normal) }
             }
+            let query = ARRaycastQuery(origin: start, direction: -up, allowing: .existingPlaneGeometry, alignment: .any)
+            hits += arView.session.raycast(query)
+                .filter { simd_distance($0.worldTransform.translation, start) <= 2 * SurfaceSnap.reach }
+                .map { SurfaceSnap.Hit(position: $0.worldTransform.translation, normal: $0.worldTransform.yAxis) }
+            guard let correction = SurfaceSnap.correction(for: placed, hits: hits) else { continue }
+            settleCorrections[actor.id] = correction
+            scatter.move(actor.id, to: placed * correction)
         }
     }
 
@@ -978,7 +1075,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         squadLocalAnchors = [:]
         squadAnchors = [:]
         placedFromSpot = []
-        settleOffsets = [:]
+        settleCorrections = [:]
         squadGaveUp = false
         tags.clear()
         scatter.clear()
@@ -997,10 +1094,16 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
                 placeRoomMap()
                 continue
             }
+            if anchor.name?.hasPrefix(Self.localOriginPrefix) == true {
+                // The point this device worked out from the host's screen, as ARKit refines
+                // where it is.
+                if anchor.identifier == squadOriginID, anchor.identifier == localOrigin?.identifier {
+                    squadOrigin = anchor.transform
+                    replaceFromSpots()
+                }
+                continue
+            }
             if anchor.name?.hasPrefix(Self.originPrefix) == true {
-                // From the host's map, before this device has matched the room: where it says
-                // it is means nothing yet (followHostMapJoin takes it once matched).
-                if joiningHostMap { continue }
                 // The host's reference point: here once this device has synced with the host.
                 guard squadOriginID == nil || squadOriginID == anchor.identifier else { continue }
                 squadOriginID = anchor.identifier
@@ -1197,6 +1300,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         if newMode != .scanning { scanRing.hide() }
         if newMode != .placing { probe = nil }
         if newMode != .showing { offscreenDirection = nil }
+        if newMode != .hunting, hintCircle != nil { hintCircle = nil }
         refreshGhost()
     }
 
@@ -1606,7 +1710,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         // at the map's coordinates inside a brand new coordinate system — a random spot,
         // often under the floor.
         if stage == .worldMap, !sawRelocalizingState {
-            spotIssue = "Recognizing the room — point at the spot you scanned"
+            spotIssue = "Finding the room · point at the spot you scanned"
             return
         }
         guard let anchor = frame.anchors.first(where: { $0.name == Self.anchorName }) ?? hideAnchor else {
@@ -1653,7 +1757,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
             startLocating(.worldMap)
         case .resume where inStage > 25, .worldMap where inStage > 20:
             beginReplacement()
-            spotIssue = "Point at your hiding spot and tap Put It Here — or keep pointing and it will find it itself"
+            spotIssue = "Point at your hiding spot and tap Put it here, or keep pointing until it finds it"
         default:
             break
         }
@@ -1718,7 +1822,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         stage = .resume
         stageStarted = Date()
         sawRelocalizingState = false
-        spotIssue = "Tracking jumped — finding the spot again"
+        spotIssue = "Lost the spot · finding it again"
     }
 
     /// Fits the scanned surroundings onto what LiDAR sees now, so a hand-placed
@@ -2050,31 +2154,54 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
     /// Screen-edge arrow toward the character while the hider checks it in AR, or toward
     /// the nearest hidden one when the clue drops in the "lots of them" game.
     private func updateOffscreenDirection() {
-        var target: Vec3?
-        var onScreen = false
         if scatterMode {
-            if pointsToNearestHidden, mode == .hunting,
-               let actor = scatter.nearestUnfound(to: arView.cameraTransform.translation, excludingOwner: squadMe) {
-                target = actor.worldCenter
-                onScreen = actor.isOnScreen(in: arView)
-            }
-        } else if characterStatus == .visible, mode == .showing, let center = presenter.worldCenter {
-            target = center
-            onScreen = presenter.isOnScreen
-        }
-        let inView = scatterMode && target != nil && onScreen
-        if hintTargetInView != inView { hintTargetInView = inView }
-        guard let center = target else {
-            if offscreenDirection != nil { offscreenDirection = nil }
+            updateHintArea()
             return
         }
-        if onScreen {
+        guard characterStatus == .visible, mode == .showing, let center = presenter.worldCenter, !presenter.isOnScreen else {
             if offscreenDirection != nil { offscreenDirection = nil }
             return
         }
         // Direction in the on-screen camera's frame (+X right, +Y up); flip y for screen space.
         let local = arView.cameraTransform.matrix.inverse.transformPoint(center)
         offscreenDirection = atan2(Double(-local.y), Double(local.x))
+    }
+
+    /// The hint in Swarm and Squad: an arrow towards the area the nearest one is in, and a
+    /// circle round that area once it's in view (HintZone).
+    private func updateHintArea() {
+        guard pointsToNearestHidden, mode == .hunting, let actor = hintTarget() else {
+            if offscreenDirection != nil { offscreenDirection = nil }
+            if hintCircle != nil { hintCircle = nil }
+            if hintTargetInView { hintTargetInView = false }
+            return
+        }
+        let draw = hintDraws[actor.id] ?? (Float.random(in: 0 ..< 2 * .pi), Float.random(in: 0...1))
+        hintDraws[actor.id] = draw
+        let middle = HintZone.middle(for: actor.worldCenter, up: actor.placement.yAxis, angle: draw.angle, fraction: draw.fraction)
+        let camera = arView.cameraTransform.matrix
+        let local = camera.inverse.transformPoint(middle)
+        if local.z < -0.05, let point = arView.project(middle),
+           arView.bounds.insetBy(dx: 30, dy: 30).contains(point),
+           let edge = arView.project(middle + simd_normalize(camera.xAxis) * HintZone.radius) {
+            let limit = min(arView.bounds.width, arView.bounds.height) * 0.45
+            let radius = min(max(hypot(edge.x - point.x, edge.y - point.y), 60), limit)
+            let circle = HintCircle(center: point, radius: radius)
+            if hintCircle != circle { hintCircle = circle }
+            if offscreenDirection != nil { offscreenDirection = nil }
+            if !hintTargetInView { hintTargetInView = true }
+            return
+        }
+        if hintCircle != nil { hintCircle = nil }
+        if hintTargetInView { hintTargetInView = false }
+        offscreenDirection = atan2(Double(-local.y), Double(local.x))
+    }
+
+    private func hintTarget() -> ChameleonActor? {
+        if let id = hintTargetID, let actor = scatter.actor(id), !actor.isFound, !actor.suppressed { return actor }
+        let next = scatter.nearestUnfound(to: arView.cameraTransform.translation, excludingOwner: squadMe)
+        hintTargetID = next?.id
+        return next
     }
 
     // MARK: - Reset
@@ -2488,7 +2615,8 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
         updateTrackingHint(frame.camera.trackingState)
         if frame.worldMappingStatus != mappingStatus { mappingStatus = frame.worldMappingStatus }
         maintainSquadOrigin(frame)
-        followHostMapJoin(frame)
+        shareHostScreen(frame)
+        followHostScreen(frame)
         updateTags(frame)
 
         switch mode {
@@ -2856,7 +2984,7 @@ final class ARSessionController: NSObject, ObservableObject, ARSessionDelegate, 
             case .insufficientFeatures: hint = "Not enough detail here"
             case .relocalizing:
                 hint = isRefindingRoom ? "Look around · finding the room again"
-                                       : joiningHostMap || characterStatus == .locating ? nil : "Finding your place…"
+                                       : characterStatus == .locating ? nil : "Finding your place…"
             @unknown default: hint = "Hold steady"
             }
         }
